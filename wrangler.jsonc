@@ -7,7 +7,10 @@
   "workers_dev": false,
   "preview_urls": false,
   "routes": [{ "pattern": "speedwagon-fedi.catswords.net", "custom_domain": true }],
-  "vars": { "ORIGIN": "https://speedwagon-fedi.catswords.net", "ALLOW_PRIVATE_ADDRESS": "false" },
+  "vars": { "ORIGIN": "https://speedwagon-fedi.catswords.net", "ALLOW_PRIVATE_ADDRESS": "false",
+    "ACCESS_ISSUER": "https://catswords.cloudflareaccess.com",
+    "ACCESS_AUD": "0cd906c7fa66e9e15b5c3eb80342d3e5650a61f46d21da47fc01a6dd514b9162"
+  },
   "secrets": { "required": ["ADMIN_TOKEN"] },
   "observability": { "enabled": true },
   "d1_databases": [

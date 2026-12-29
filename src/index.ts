@@ -4,7 +4,9 @@ import { configureSync, getConsoleSink } from "@logtape/logtape";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
-import { buildFederation } from "./federation";
+import { verifyAccess } from "./access";
+import consoleHtml from "./console.html";
+import { buildFederation, escapeHtml } from "./federation";
 import { handleMcp } from "./mcp";
 import { ackMessages, address, fail, listAgents, listMessages, sendMessage } from "./messages";
 import { type Agent, HANDLE, hasPeers, isPeer, newToken, sha256 } from "./store";
@@ -18,7 +20,7 @@ configureSync({
   ],
 });
 
-type App = { Bindings: Env; Variables: { agent: Agent } };
+type App = { Bindings: Env; Variables: { agent: Agent; adminEmail: string } };
 
 const app = new Hono<App>();
 
@@ -50,21 +52,16 @@ const bearer = (c: Context<App>): string =>
 
 // ---------------------------------------------------------------- admin API
 
-app.use("/admin/*", async (c, next) => {
-  const token = bearer(c);
-  const expected = c.env.ADMIN_TOKEN;
-  // Comparing digests keeps the comparison independent of the secret's contents.
-  if (!expected || (await sha256(token)) !== (await sha256(expected))) fail(401, "invalid admin token");
-  await next();
-});
+// Served twice: under /admin for scripts (ADMIN_TOKEN) and /console/api for the page (Cloudflare Access).
+const admin = new Hono<App>();
 
-app.get("/admin/agents", async (c) => {
+admin.get("/agents", async (c) => {
   const { results } = await c.env.DB
     .prepare("SELECT handle, name, created_at, disabled_at FROM agents ORDER BY handle").all();
   return c.json({ agents: results });
 });
 
-app.post("/admin/agents", async (c) => {
+admin.post("/agents", async (c) => {
   const { handle, name = handle } = await body(c);
   if (typeof handle !== "string" || !HANDLE.test(handle)) return fail(400, "handle must match [a-z0-9_]{1,32}");
   if (typeof name !== "string" || name.length > 100) return fail(400, "name must be a string of up to 100 characters");
@@ -76,7 +73,7 @@ app.post("/admin/agents", async (c) => {
   return c.json({ handle, name, token }, 201);
 });
 
-app.post("/admin/agents/:handle/token", async (c) => {
+admin.post("/agents/:handle/token", async (c) => {
   const token = newToken();
   const { meta } = await c.env.DB
     .prepare("UPDATE agents SET token_hash = ? WHERE handle = ? AND disabled_at IS NULL")
@@ -85,7 +82,7 @@ app.post("/admin/agents/:handle/token", async (c) => {
   return c.json({ handle: c.req.param("handle"), token });
 });
 
-app.delete("/admin/agents/:handle", async (c) => {
+admin.delete("/agents/:handle", async (c) => {
   const { meta } = await c.env.DB
     .prepare("UPDATE agents SET token_hash = NULL, disabled_at = ? WHERE handle = ? AND disabled_at IS NULL")
     .bind(new Date().toISOString(), c.req.param("handle")).run();
@@ -93,12 +90,12 @@ app.delete("/admin/agents/:handle", async (c) => {
   return c.body(null, 204);
 });
 
-app.get("/admin/peers", async (c) => {
+admin.get("/peers", async (c) => {
   const { results } = await c.env.DB.prepare("SELECT host, created_at FROM peers ORDER BY host").all();
   return c.json({ peers: results });
 });
 
-app.put("/admin/peers/:host", async (c) => {
+admin.put("/peers/:host", async (c) => {
   const host = c.req.param("host").toLowerCase();
   if (!/^[a-z0-9.-]+(:\d+)?$/.test(host)) fail(400, "invalid host");
   await c.env.DB.prepare("INSERT OR IGNORE INTO peers (host, created_at) VALUES (?, ?)")
@@ -106,9 +103,42 @@ app.put("/admin/peers/:host", async (c) => {
   return c.json({ host });
 });
 
-app.delete("/admin/peers/:host", async (c) => {
+admin.delete("/peers/:host", async (c) => {
   await c.env.DB.prepare("DELETE FROM peers WHERE host = ?").bind(c.req.param("host").toLowerCase()).run();
   return c.body(null, 204);
+});
+
+app.use("/admin/*", async (c, next) => {
+  const token = bearer(c);
+  const expected = c.env.ADMIN_TOKEN;
+  // Comparing digests keeps the comparison independent of the secret's contents.
+  if (!expected || (await sha256(token)) !== (await sha256(expected))) fail(401, "invalid admin token");
+  await next();
+});
+app.route("/admin", admin);
+
+const accessAuth: MiddlewareHandler<App> = async (c, next) => {
+  const email = await verifyAccess(c.req.raw, c.env.ACCESS_ISSUER, c.env.ACCESS_AUD);
+  if (email === null) return fail(403, "Cloudflare Access login required");
+  // Access authenticates by cookie, so changes must come from our own page.
+  if (c.req.method !== "GET" && c.req.header("Origin") !== c.env.ORIGIN) fail(403, "cross-origin request refused");
+  if (c.req.method !== "GET") console.log(`console: ${email} ${c.req.method} ${c.req.path}`);
+  c.set("adminEmail", email);
+  await next();
+  c.header("Cache-Control", "no-store");
+};
+app.use("/console", accessAuth);
+app.use("/console/*", accessAuth);
+app.route("/console/api", admin);
+
+app.get("/console", (c) => {
+  const nonce = crypto.randomUUID();
+  c.header("Content-Security-Policy",
+    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; ` +
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  c.header("Referrer-Policy", "no-referrer");
+  c.header("X-Content-Type-Options", "nosniff");
+  return c.html(consoleHtml.replaceAll("__NONCE__", nonce).replace("__EMAIL__", () => escapeHtml(c.get("adminEmail"))));
 });
 
 // ---------------------------------------------------------------- agent API (REST and MCP)

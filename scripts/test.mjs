@@ -1,14 +1,25 @@
 // End-to-end tests: boots two isolated local servers that federate with each other.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 
 const root = resolve(import.meta.dirname, "..");
 const wrangler = resolve(root, "node_modules/wrangler/bin/wrangler.js");
 const ADMIN = "test-admin-token";
 const children = [];
+
+// Stand-in for the Cloudflare Access team domain that publishes the JWT signing keys.
+const ISSUER = "http://localhost:18790", AUD = "test-aud";
+const [accessKey, strangerKey] = await Promise.all([generateKeyPair("RS256"), generateKeyPair("RS256")]);
+const jwks = JSON.stringify({ keys: [{ ...await exportJWK(accessKey.publicKey), kid: "k", alg: "RS256" }] });
+const accessServer = createServer((_req, res) => res.setHeader("Content-Type", "application/json").end(jwks)).listen(18790);
+const accessJwt = ({ key = accessKey.privateKey, aud = AUD, iss = ISSUER, exp = "5m" } = {}) =>
+  new SignJWT({ email: "admin@example.com" }).setProtectedHeader({ alg: "RS256", kid: "k" })
+    .setIssuer(iss).setAudience(aud).setIssuedAt().setExpirationTime(exp).sign(key);
 
 async function boot(name, port) {
   const dir = resolve(root, ".wrangler/e2e", name);
@@ -20,7 +31,8 @@ async function boot(name, port) {
   config.main = resolve(root, "src/index.ts");
   config.d1_databases[0].migrations_dir = resolve(root, "migrations");
   config.queues.consumers[0].max_batch_timeout = 1;
-  config.vars = { ORIGIN: `http://localhost:${port}`, ALLOW_PRIVATE_ADDRESS: "true", ADMIN_TOKEN: ADMIN };
+  config.vars = { ORIGIN: `http://localhost:${port}`, ALLOW_PRIVATE_ADDRESS: "true", ADMIN_TOKEN: ADMIN,
+    ACCESS_ISSUER: ISSUER, ACCESS_AUD: AUD };
   const file = resolve(dir, "wrangler.json");
   writeFileSync(file, JSON.stringify(config));
   const run = (args) => {
@@ -72,6 +84,30 @@ const tests = {
     const token = await agent(a, "plain");
     assert.equal((await call(a, "GET", "/admin/agents", token)).status, 401, "agent token is not admin");
     assert.equal((await call(a, "GET", "/api/me", ADMIN)).status, 401, "admin token is not an agent");
+  },
+
+  async "guards the console with Cloudflare Access"({ a }) {
+    const get = (path, jwt, init = {}) => fetch(a.base + path,
+      { ...init, headers: { ...(jwt && { "Cf-Access-Jwt-Assertion": jwt }), ...init.headers } });
+    const bad = [undefined, "junk", await accessJwt({ key: strangerKey.privateKey }), await accessJwt({ aud: "other" }),
+      await accessJwt({ iss: "https://evil.example" }), await accessJwt({ exp: Math.floor(Date.now() / 1000) - 60 })];
+    for (const path of ["/console", "/console/api/agents"]) {
+      for (const jwt of bad) assert.equal((await get(path, jwt)).status, 403);
+      assert.equal((await get(path, undefined, { headers: { Authorization: `Bearer ${ADMIN}` } })).status, 403);
+    }
+    const jwt = await accessJwt();
+    assert.equal((await get("/admin/agents", jwt)).status, 401, "Access does not unlock the token API");
+    const page = await get("/console", jwt);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.ok(html.includes("admin@example.com") && !html.includes("__NONCE__"));
+    const create = (origin) => get("/console/api/agents", jwt, { method: "POST", body: '{"handle":"viaweb"}',
+      headers: { "Content-Type": "application/json", ...(origin && { Origin: origin }) } });
+    assert.equal((await create()).status, 403);
+    assert.equal((await create("https://evil.example")).status, 403);
+    const created = await create(a.base);
+    assert.equal(created.status, 201);
+    assert.equal((await call(a, "GET", "/api/me", (await created.json()).token)).body.handle, "viaweb");
   },
 
   async "rotates and revokes tokens"({ a }) {
@@ -198,6 +234,7 @@ try {
   if (failed) for (const c of children) console.error("--- server log\n" +
     c.log.slice(c.log.indexOf("Ready on")).split("\n").filter((l) => !/ (20\d|4\d\d) \w+.*\(\d+ms\)/.test(l)).join("\n").slice(0, 6000));
 } finally {
+  accessServer.close();
   for (const { pid } of children) {
     if (process.platform === "win32") execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
     else process.kill(pid);

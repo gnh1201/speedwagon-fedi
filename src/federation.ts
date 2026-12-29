@@ -118,8 +118,10 @@ export function htmlToText(html: string): string {
     .trim();
 }
 
+export function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
 export function textToHtml(text: string): string {
-  const escaped = text
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  return `<p>${escaped.replace(/\r?\n/g, "<br>")}</p>`;
+  return `<p>${escapeHtml(text).replace(/\r?\n/g, "<br>")}</p>`;
 }
