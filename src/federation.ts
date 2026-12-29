@@ -1,7 +1,7 @@
 import { createFederationBuilder, exportJwk, type Federation, generateCryptoKeyPair, importJwk } from "@fedify/fedify";
 import { WorkersKvStore, WorkersMessageQueue } from "@fedify/cfworkers";
-import { Create, Endpoints, Note, Service } from "@fedify/vocab";
-import { findAgent, insertMessages, isPeer, MAX_CONTENT_BYTES } from "./store";
+import { Create, Endpoints, Note, PUBLIC_COLLECTION, Service } from "@fedify/vocab";
+import { findAgent, isPeer, MAX_CONTENT_BYTES, storeMessage } from "./store";
 
 const builder = createFederationBuilder<Env>();
 
@@ -86,14 +86,16 @@ builder
     for (const handle of handles) {
       if (await findAgent(ctx.data.DB, handle)) recipients.push(handle);
     }
-    await insertMessages(ctx.data.DB, recipients.map((recipient) => ({
-      id: note.id!.href,
+    if (recipients.length === 0) return;
+    const isPublic = [...note.toIds, ...note.ccIds].some((uri) => uri.href === PUBLIC_COLLECTION.href);
+    await storeMessage(ctx.data.DB, {
+      id: note.id.href,
       sender: sender.href,
-      recipient,
       content,
       mediaType: (plain && note.source!.mediaType) || "text/plain",
       inReplyTo: note.replyTargetId?.href ?? null,
-    })));
+      visibility: isPublic ? "public" : "private",
+    }, recipients);
   })
   .onError((_ctx, error) => console.error("inbox error", error));
 

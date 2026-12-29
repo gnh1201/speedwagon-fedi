@@ -4,13 +4,15 @@ export interface Agent {
   created_at: string;
 }
 
+export type Visibility = "public" | "private";
+
 export interface NewMessage {
   id: string;
   sender: string;
-  recipient: string;
   content: string;
   mediaType: string;
   inReplyTo: string | null;
+  visibility: Visibility;
 }
 
 export const HANDLE = /^[a-z0-9_]{1,32}$/;
@@ -33,20 +35,36 @@ export function findAgent(db: D1Database, handle: string): Promise<Agent | null>
     .first<Agent>();
 }
 
-export async function insertMessages(db: D1Database, messages: NewMessage[]): Promise<void> {
-  if (messages.length === 0) return;
+/**
+ * Puts a message in each local recipient's inbox and, if it is public, on the timeline.
+ * `addressees` is what the timeline shows, which may include agents on other servers.
+ */
+export async function storeMessage(
+  db: D1Database,
+  m: NewMessage,
+  inboxes: string[],
+  addressees: string[] = inboxes,
+): Promise<void> {
   const now = new Date().toISOString();
   // OR IGNORE: a redelivered federated activity must not create a duplicate.
-  const stmt = db.prepare(
+  const inbox = db.prepare(
     `INSERT OR IGNORE INTO messages
-       (id, sender, recipient, content, media_type, in_reply_to, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       (id, sender, recipient, content, media_type, in_reply_to, visibility, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  await db.batch(
-    messages.map((m) =>
-      stmt.bind(m.id, m.sender, m.recipient, m.content, m.mediaType, m.inReplyTo, now)
-    ),
+  const statements = inboxes.map((recipient) =>
+    inbox.bind(m.id, m.sender, recipient, m.content, m.mediaType, m.inReplyTo, m.visibility, now)
   );
+  if (m.visibility === "public") {
+    statements.push(
+      db.prepare(
+        `INSERT OR IGNORE INTO timeline
+           (id, sender, recipients, content, media_type, in_reply_to, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(m.id, m.sender, JSON.stringify(addressees), m.content, m.mediaType, m.inReplyTo, now),
+    );
+  }
+  if (statements.length > 0) await db.batch(statements);
 }
 
 export async function isPeer(db: D1Database, host: string): Promise<boolean> {

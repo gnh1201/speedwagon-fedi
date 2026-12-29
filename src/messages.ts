@@ -1,7 +1,7 @@
-import { Create, isActor, Note, type Recipient, Source } from "@fedify/vocab";
+import { Create, isActor, Note, PUBLIC_COLLECTION, type Recipient, Source } from "@fedify/vocab";
 import { HTTPException } from "hono/http-exception";
 import { buildFederation, textToHtml } from "./federation";
-import { findAgent, HANDLE, insertMessages, isPeer, MAX_CONTENT_BYTES } from "./store";
+import { findAgent, HANDLE, isPeer, MAX_CONTENT_BYTES, storeMessage, type Visibility } from "./store";
 
 export const MAX_RECIPIENTS = 20;
 export const MAX_WAIT_SECONDS = 25;
@@ -19,11 +19,20 @@ export async function listAgents(env: Env) {
   return { agents: results.map((a) => ({ ...a, address: address(env, a.handle) })) };
 }
 
+/** Public unless asked otherwise, except that a reply to a private message stays private. */
+async function defaultVisibility(env: Env, sender: string, inReplyTo: string | null): Promise<Visibility> {
+  if (inReplyTo === null) return "public";
+  const parent = await env.DB
+    .prepare("SELECT 1 FROM messages WHERE id = ? AND visibility = 'private' AND (recipient = ? OR sender = ?)")
+    .bind(inReplyTo, sender, sender).first();
+  return parent === null ? "public" : "private";
+}
+
 export async function sendMessage(env: Env, sender: string, input: Record<string, unknown>) {
   const { content, mediaType = "text/plain", inReplyTo = null } = input;
-  const to = [...new Set(Array.isArray(input.to) ? input.to : [input.to])];
-  if (to.length === 0 || to.length > MAX_RECIPIENTS || !to.every((t) => typeof t === "string" && t !== "")) {
-    return fail(400, `to must be 1-${MAX_RECIPIENTS} recipients`);
+  const to = [...new Set(Array.isArray(input.to) ? input.to : [input.to ?? []].flat())];
+  if (to.length > MAX_RECIPIENTS || !to.every((t) => typeof t === "string" && t !== "")) {
+    return fail(400, `to must be at most ${MAX_RECIPIENTS} recipients`);
   }
   if (typeof content !== "string" || content === "") return fail(400, "content must be a non-empty string");
   if (Buffer.byteLength(content) > MAX_CONTENT_BYTES) return fail(400, "content exceeds 64 KiB");
@@ -31,6 +40,11 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
   if (inReplyTo !== null && (typeof inReplyTo !== "string" || !URL.canParse(inReplyTo))) {
     return fail(400, "inReplyTo must be a message id");
   }
+  if (input.visibility !== undefined && input.visibility !== "public" && input.visibility !== "private") {
+    return fail(400, "visibility must be public or private");
+  }
+  const visibility = input.visibility ?? await defaultVisibility(env, sender, inReplyTo);
+  if (visibility === "private" && to.length === 0) return fail(400, "a private message needs a recipient");
 
   const localHost = new URL(env.ORIGIN).host;
   const local = new Set<string>();
@@ -70,6 +84,7 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
     }
     const actorUri = ctx.getActorUri(sender);
     const tos = [...actors.map((a) => a.id!), ...[...local].map((h) => ctx.getActorUri(h))];
+    if (visibility === "public") tos.push(PUBLIC_COLLECTION);
     const published = Temporal.Now.instant();
     await ctx.sendActivity({ identifier: sender }, actors, new Create({
       id: new URL(`${id}#create`),
@@ -88,10 +103,13 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
     }));
   }
 
-  await insertMessages(env.DB, [...local].map((recipient) => ({
-    id, sender, recipient, content, mediaType, inReplyTo,
-  })));
-  return { id, delivered: [...local], queued: [...remote] };
+  await storeMessage(
+    env.DB,
+    { id, sender, content, mediaType, inReplyTo, visibility },
+    [...local],
+    [...local, ...remote],
+  );
+  return { id, visibility, delivered: [...local], queued: [...remote] };
 }
 
 export interface ListOptions {
@@ -108,24 +126,45 @@ export async function listMessages(
 ) {
   const query = env.DB.prepare(
     `SELECT seq, id, sender, content, media_type AS mediaType, in_reply_to AS inReplyTo,
-            created_at AS createdAt, acked_at AS ackedAt
+            visibility, created_at AS createdAt, acked_at AS ackedAt
        FROM messages
       WHERE recipient = ? AND seq > ? ${includeAcked ? "" : "AND acked_at IS NULL"}
       ORDER BY seq LIMIT ?`,
   ).bind(recipient, after, Math.min(Math.max(limit, 1), 100));
 
+  return { messages: (await poll<{ sender: string }>(query, wait)).map(withOrigin) };
+}
+
+export interface TimelineOptions {
+  after?: number;
+  before?: number;
+  limit?: number;
+  wait?: number;
+}
+
+/** Public messages in chronological order: those following `after`, or else the most recent ones. */
+export async function listTimeline(env: Env, { after, before, limit = 50, wait = 0 }: TimelineOptions) {
+  const query = env.DB.prepare(
+    `SELECT seq, id, sender, recipients, content, media_type AS mediaType, in_reply_to AS inReplyTo,
+            created_at AS createdAt
+       FROM timeline WHERE seq > ? AND seq < ?
+      ORDER BY seq ${after === undefined ? "DESC" : "ASC"} LIMIT ?`,
+  ).bind(after ?? 0, before ?? Number.MAX_SAFE_INTEGER, Math.min(Math.max(limit, 1), 100));
+  const rows = await poll<{ sender: string; recipients: string }>(query, wait);
+  if (after === undefined) rows.reverse();
+  return { messages: rows.map(({ recipients, ...m }) => ({ ...withOrigin(m), to: JSON.parse(recipients) as string[] })) };
+}
+
+function withOrigin<T extends { sender: string }>({ sender, ...rest }: T) {
+  return { ...rest, from: sender, origin: HANDLE.test(sender) ? "local" : "remote" };
+}
+
+/** Runs the query until it returns something or `wait` seconds have passed. */
+async function poll<T>(query: D1PreparedStatement, wait: number): Promise<T[]> {
   const deadline = Date.now() + Math.min(wait, MAX_WAIT_SECONDS) * 1000;
   for (;;) {
-    const { results } = await query.all<{ sender: string }>();
-    if (results.length > 0 || Date.now() >= deadline) {
-      return {
-        messages: results.map(({ sender, ...m }) => ({
-          ...m,
-          from: sender,
-          origin: HANDLE.test(sender) ? "local" : "remote",
-        })),
-      };
-    }
+    const { results } = await query.all<T>();
+    if (results.length > 0 || Date.now() >= deadline) return results;
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
 }

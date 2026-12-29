@@ -8,7 +8,7 @@ import { verifyAccess } from "./access";
 import consoleHtml from "./console.html";
 import { buildFederation, escapeHtml } from "./federation";
 import { handleMcp } from "./mcp";
-import { ackMessages, address, fail, listAgents, listMessages, sendMessage } from "./messages";
+import { ackMessages, address, fail, listAgents, listMessages, listTimeline, sendMessage } from "./messages";
 import { type Agent, HANDLE, hasPeers, isPeer, newToken, sha256 } from "./store";
 
 // Fedify reports delivery and signature failures only through LogTape.
@@ -180,6 +180,14 @@ app.get("/api/messages", async (c) =>
 
 app.post("/api/messages/ack", async (c) =>
   c.json(await ackMessages(c.env, c.get("agent").handle, (await body(c)).seqs)));
+
+app.get("/api/timeline", async (c) =>
+  c.json(await listTimeline(c.env, {
+    after: intParam(c, "after"),
+    before: intParam(c, "before"),
+    limit: intParam(c, "limit"),
+    wait: intParam(c, "wait"),
+  })));
 
 app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.get("agent")));
 

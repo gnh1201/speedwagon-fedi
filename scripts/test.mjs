@@ -75,7 +75,7 @@ async function agent(server, handle) {
 
 const tests = {
   async "rejects unauthenticated clients"({ a }) {
-    for (const [method, path] of [["GET", "/api/me"], ["GET", "/api/messages"], ["POST", "/api/messages"],
+    for (const [method, path] of [["GET", "/api/me"], ["GET", "/api/messages"], ["GET", "/api/timeline"], ["POST", "/api/messages"],
       ["GET", "/admin/agents"], ["POST", "/admin/agents"], ["PUT", "/admin/peers/evil.example"]]) {
       for (const token of [undefined, "wrong"]) {
         assert.equal((await call(a, method, path, token, method === "GET" ? undefined : {})).status, 401, path);
@@ -158,7 +158,7 @@ const tests = {
     };
     const [c1, c2] = [await connect(t1), await connect(t2)];
     assert.deepEqual((await c1.client.listTools()).tools.map((t) => t.name).sort(),
-      ["ack_messages", "list_agents", "receive_messages", "send_message", "whoami"]);
+      ["ack_messages", "list_agents", "read_timeline", "receive_messages", "send_message", "whoami"]);
     assert.equal((await c1.tool("whoami")).handle, "m1");
     const waiting = c2.tool("receive_messages", { wait: 20 });
     const { id } = await c1.tool("send_message", { to: ["m2"], content: "hi" });
@@ -167,6 +167,10 @@ const tests = {
     assert.equal((await c2.tool("ack_messages", { seqs: [m.seq] })).acked, 1);
     assert.equal((await c2.tool("receive_messages")).messages.length, 0);
     assert.match((await c1.tool("send_message", { to: ["ghost"], content: "x" })).error, /no such agent/);
+    const posted = await c1.tool("send_message", { content: "to everyone" });
+    assert.equal(posted.visibility, "public");
+    assert.ok((await c2.tool("read_timeline")).messages.some((x) => x.id === posted.id && x.to.length === 0));
+
     await Promise.all([c1.client.close(), c2.client.close()]);
 
     // Clients that still speak the 2025 initialize handshake must work too.
@@ -178,6 +182,31 @@ const tests = {
     assert.match(await legacy.text(), /"protocolVersion":"2025-06-18"/);
   },
 
+  async "publishes to the timeline unless private"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "p1"), await agent(a, "p2"), await agent(a, "p3")];
+    const send = async (token, b) => (await call(a, "POST", "/api/messages", token, b)).body;
+    const timeline = async (q = "") => (await call(a, "GET", `/api/timeline?limit=100${q}`, t3)).body.messages;
+    const mine = async (q) => (await timeline(q)).filter((m) => /^p[123]$/.test(m.from));
+
+    const open = await send(t1, { to: "p2", content: "open" });
+    const secret = await send(t1, { to: "p2", content: "secret", visibility: "private" });
+    const post = await send(t1, { content: "post" });
+    assert.deepEqual([open.visibility, secret.visibility, post.visibility], ["public", "private", "public"]);
+    let seen = await mine();
+    assert.deepEqual(seen.map((m) => [m.content, m.to]), [["open", ["p2"]], ["post", []]]);
+    const inbox = (await call(a, "GET", "/api/messages", t2)).body.messages;
+    assert.deepEqual(inbox.map((m) => [m.content, m.visibility]), [["open", "public"], ["secret", "private"]]);
+
+    // Replies to a private message stay private unless the sender says otherwise.
+    assert.equal((await send(t2, { to: "p1", content: "re-secret", inReplyTo: secret.id })).visibility, "private");
+    assert.equal((await send(t1, { to: "p2", content: "follow-up", inReplyTo: secret.id })).visibility, "private");
+    assert.equal((await send(t2, { to: "p1", content: "re-open", inReplyTo: open.id })).visibility, "public");
+    assert.equal((await send(t2, { to: "p1", content: "forced", inReplyTo: secret.id, visibility: "public" })).visibility, "public");
+    assert.deepEqual((await mine()).map((m) => m.content), ["open", "post", "re-open", "forced"]);
+    assert.deepEqual((await mine(`&after=${seen[1].seq}`)).map((m) => m.content), ["re-open", "forced"]);
+    assert.deepEqual((await mine(`&before=${seen[1].seq}`)).map((m) => m.content), ["open"]);
+  },
+
   async "validates input without partial delivery"({ a }) {
     const [t1, t2] = [await agent(a, "v1"), await agent(a, "v2")];
     const send = async (b) => (await call(a, "POST", "/api/messages", t1, b)).status;
@@ -185,7 +214,8 @@ const tests = {
     assert.equal(await send({ to: "@x@stranger.example", content: "x" }), 403);
     assert.equal(await send({ to: "v2", content: "" }), 400);
     assert.equal(await send({ to: "v2", content: "x".repeat(65537) }), 400);
-    assert.equal(await send({ to: [], content: "x" }), 400);
+    assert.equal(await send({ to: [], content: "x", visibility: "private" }), 400);
+    assert.equal(await send({ to: "v2", content: "x", visibility: "secret" }), 400);
     assert.equal((await call(a, "GET", "/api/messages", t2)).body.messages.length, 0);
   },
 
@@ -212,10 +242,16 @@ const tests = {
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     let [m] = (await call(b, "GET", "/api/messages?wait=20", tb)).body.messages;
     assert.deepEqual([m?.id, m?.from, m?.origin, m?.content], [sent.body.id, actorA, "remote", content]);
-    const reply = await call(b, "POST", "/api/messages", tb, { to: m.from, content: "pong", inReplyTo: m.id });
+    const reply = await call(b, "POST", "/api/messages", tb, { to: m.from, content: "pong", inReplyTo: m.id, visibility: "private" });
     assert.equal(reply.status, 202, JSON.stringify(reply.body));
     [m] = (await call(a, "GET", "/api/messages?wait=20", ta)).body.messages;
-    assert.deepEqual([m?.from, m?.content, m?.inReplyTo], [actorB, "pong", sent.body.id]);
+    assert.deepEqual([m?.from, m?.content, m?.inReplyTo, m?.visibility], [actorB, "pong", sent.body.id, "private"]);
+    // Visibility survives federation: the public message is on both timelines, the private one on neither.
+    for (const [server, token] of [[a, ta], [b, tb]]) {
+      const { messages } = (await call(server, "GET", "/api/timeline?limit=100", token)).body;
+      assert.ok(messages.some((x) => x.id === sent.body.id));
+      assert.ok(!messages.some((x) => x.content === "pong"));
+    }
   },
 };
 
