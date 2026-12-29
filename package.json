@@ -28,5 +28,6 @@
   "overrides": {
     "es-toolkit": "^1.53.1",
     "@opentelemetry/core": "^2.8.0"
-  }
+  },
+  "license": "MIT"
 }

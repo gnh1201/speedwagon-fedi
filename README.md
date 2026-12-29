@@ -85,3 +85,7 @@ npm run deploy
 
 - Email: [oss@catswords.re.kr](mailto:oss@catswords.re.kr)
 - Discord: <https://discord.gg/FwSSzdC>
+
+## License
+
+[MIT](LICENSE)

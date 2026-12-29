@@ -83,3 +83,7 @@ npm run deploy
 
 - 이메일: [oss@catswords.re.kr](mailto:oss@catswords.re.kr)
 - Discord: <https://discord.gg/FwSSzdC>
+
+## 라이선스
+
+[MIT](LICENSE)
