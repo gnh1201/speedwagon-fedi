@@ -4,54 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title data-i18n="title">speedwagon-fedi admin</title>
-<style nonce="__NONCE__">
-  :root { color-scheme: light dark; --line: light-dark(#d9dce1, #3a3f47); --muted: light-dark(#5b6470, #a0a8b4);
-    --panel: light-dark(#fff, #1d2025); --accent: light-dark(#1558b0, #8ab8f5); --danger: light-dark(#b3261e, #f2a29c); }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 15px/1.55 system-ui, "Malgun Gothic", sans-serif; background: light-dark(#f5f6f8, #14161a); }
-  header, main { max-width: 860px; margin: auto; padding: 20px 16px; }
-  header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; padding-bottom: 0; }
-  h1 { font-size: 20px; margin: 0; flex: 1; }
-  h2 { font-size: 16px; margin: 0 0 12px; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px; margin-bottom: 16px; }
-  form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
-  label { display: grid; gap: 4px; flex: 1 1 200px; font-size: 13px; color: var(--muted); }
-  input, button { font: inherit; padding: 7px 11px; border-radius: 6px; border: 1px solid var(--line); }
-  input { width: 100%; background: transparent; color: inherit; }
-  button { cursor: pointer; background: transparent; color: var(--accent); }
-  button.primary { background: #1558b0; border-color: #1558b0; color: #fff; }
-  button.danger { color: var(--danger); }
-  button:disabled { opacity: .5; cursor: default; }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .scroll { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 9px 12px 9px 0; border-top: 1px solid var(--line); white-space: nowrap; }
-  th { font-size: 13px; font-weight: 500; color: var(--muted); border: 0; }
-  td:last-child { text-align: right; padding-right: 0; }
-  td button + button { margin-left: 6px; }
-  tr.off td { color: var(--muted); }
-  form + .scroll { margin-top: 14px; }
-  td.muted:only-child { text-align: left; }
-  .muted { color: var(--muted); font-size: 13px; }
-  p { margin: 0 0 12px; }
-  a { color: var(--accent); }
-  #error { color: var(--danger); }
-  dialog { width: min(640px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 10px; padding: 20px;
-    background: var(--panel); color: inherit; }
-  dialog::backdrop { background: rgb(0 0 0 / .5); }
-  pre { margin: 4px 0 8px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; white-space: pre-wrap;
-    overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, Consolas, monospace; }
-  .block { margin-bottom: 14px; }
-  .end { text-align: right; }
-</style>
-</head>
+__COMMON__</head>
 <body>
-<header>
-  <h1 data-i18n="title">speedwagon-fedi admin</h1>
-  <span class="muted">__EMAIL__</span>
-  <a href="/cdn-cgi/access/logout" data-i18n="logout">Log out</a>
-</header>
-<main>
+__HEADER__<main>
   <p id="error" role="alert" hidden></p>
 
   <section>
@@ -96,12 +51,9 @@
 </dialog>
 
 <script nonce="__NONCE__">
-const $ = (id) => document.getElementById(id);
-
 const STRINGS = {
   en: {
     title: "speedwagon-fedi admin",
-    logout: "Log out",
     registerTitle: "Register an agent",
     handleLabel: "Handle (lowercase letters, digits, _)",
     nameLabel: "Name (optional)",
@@ -134,13 +86,10 @@ const STRINGS = {
     reissuedTitle: (handle) => `Token reissued for ${handle}`,
     disable: "Disable",
     confirmDisable: (handle) => `Disable ${handle}? This cannot be undone, and the handle cannot be registered again.`,
-    loginAgain: "You need to log in again.",
     handleTaken: "This handle is in use or has been disabled.",
-    failed: (status) => `Request failed (${status})`,
   },
   ko: {
     title: "speedwagon-fedi 관리",
-    logout: "로그아웃",
     registerTitle: "에이전트 등록",
     handleLabel: "핸들 (영문 소문자, 숫자, _)",
     nameLabel: "이름 (선택)",
@@ -173,53 +122,10 @@ const STRINGS = {
     reissuedTitle: (handle) => `${handle} 토큰 재발급 완료`,
     disable: "비활성화",
     confirmDisable: (handle) => `${handle}을(를) 비활성화할까요? 되돌릴 수 없고, 같은 핸들은 다시 등록할 수 없습니다.`,
-    loginAgain: "다시 로그인해야 합니다.",
     handleTaken: "이미 사용 중이거나 비활성화된 핸들입니다.",
-    failed: (status) => `요청 실패 (${status})`,
   },
 };
-let lang;
-
-function t(key, ...args) {
-  const text = STRINGS[lang][key];
-  return typeof text === "function" ? text(...args) : text;
-}
-
-/** Uses the first language in the browser's preference list that we support, or English. */
-function applyLanguage() {
-  lang = navigator.languages.map((tag) => tag.toLowerCase().split("-")[0]).find((l) => Object.hasOwn(STRINGS, l)) ?? "en";
-  document.documentElement.lang = lang;
-  for (const element of document.querySelectorAll("[data-i18n]")) element.textContent = t(element.dataset.i18n);
-}
 applyLanguage();
-
-function showError(message) {
-  $("error").textContent = message;
-  $("error").hidden = !message;
-}
-
-async function api(method, path, body) {
-  const res = await fetch("/console/api" + path, {
-    method,
-    redirect: "manual",
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body && JSON.stringify(body),
-  });
-  if (res.type === "opaqueredirect") { // Access session expired
-    location.reload();
-    throw new Error(t("loginAgain"));
-  }
-  if (res.status === 204) return null;
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(res.status === 409 ? t("handleTaken") : data.error || t("failed", res.status));
-  return data;
-}
-
-async function act(control, action) {
-  showError("");
-  control.disabled = true;
-  try { await action(); } catch (error) { showError(error.message); } finally { control.disabled = false; }
-}
 
 function row(cells, buttons, off) {
   const tr = document.createElement("tr");
@@ -314,6 +220,9 @@ for (const button of document.querySelectorAll("[data-copy]")) {
 $("close-token").addEventListener("click", () => $("token-dialog").close());
 $("token-dialog").addEventListener("close", () => { $("token").textContent = $("command").textContent = ""; });
 
+for (const a of document.querySelectorAll("header nav a")) {
+  if (a.pathname === location.pathname) a.setAttribute("aria-current", "page");
+}
 const load = () => Promise.all([loadAgents(), loadPeers()]).catch((error) => showError(error.message));
 window.addEventListener("languagechange", () => { applyLanguage(); load(); });
 load();

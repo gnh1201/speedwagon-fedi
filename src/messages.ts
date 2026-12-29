@@ -155,6 +155,68 @@ export async function listTimeline(env: Env, { after, before, limit = 50, wait =
   return { messages: rows.map(({ recipients, ...m }) => ({ ...withOrigin(m), to: JSON.parse(recipients) as string[] })) };
 }
 
+const PREVIEW_CHARS = 2000;
+const ALL_MESSAGES_PAGE = 20;
+/** A marker that changes whenever a message is stored. */
+const NEWEST =
+  "SELECT coalesce((SELECT max(seq) FROM timeline), 0) || '-' || coalesce((SELECT max(seq) FROM messages), 0) AS newest";
+
+/**
+ * One page of every message on the server, private ones included, newest first. For administrators only.
+ * Long contents are cut to a preview; getMessageContent returns the rest.
+ */
+export async function listAllMessages(env: Env, page: number) {
+  if (page < 1 || page > 1_000_000) return fail(400, "invalid page");
+  const columns = `sender, substr(content, 1, ${PREVIEW_CHARS}) AS content, length(content) AS length,
+    media_type AS mediaType, in_reply_to AS inReplyTo`;
+  const offset = (page - 1) * ALL_MESSAGES_PAGE;
+  // Private messages have one row per recipient, so they are grouped back into one.
+  const [list, count, newest] = await env.DB.batch<Record<string, unknown>>([
+    env.DB.prepare(
+      `SELECT * FROM (
+         SELECT id, created_at AS createdAt, 'public' AS visibility, recipients, ${columns}
+           FROM timeline ORDER BY created_at DESC, id DESC LIMIT ?1)
+       UNION ALL
+       SELECT * FROM (
+         SELECT id, created_at AS createdAt, 'private' AS visibility, json_group_array(recipient) AS recipients, ${columns}
+           FROM messages WHERE visibility = 'private'
+          GROUP BY created_at, id ORDER BY created_at DESC, id DESC LIMIT ?1)
+       ORDER BY createdAt DESC, id DESC LIMIT ?2 OFFSET ?3`,
+    ).bind(offset + ALL_MESSAGES_PAGE, ALL_MESSAGES_PAGE, offset),
+    env.DB.prepare(
+      `SELECT (SELECT count(*) FROM timeline) + (SELECT count(*) FROM (
+         SELECT 1 FROM messages WHERE visibility = 'private' GROUP BY created_at, id)) AS total`,
+    ),
+    env.DB.prepare(NEWEST), // in the same transaction, so nothing can arrive between the list and the marker
+  ]);
+  const rows = list.results as { sender: string; recipients: string; length: number }[];
+  return {
+    messages: rows.map(({ recipients, length, ...m }) => ({
+      ...withOrigin(m),
+      to: JSON.parse(recipients) as string[],
+      truncated: length > PREVIEW_CHARS,
+    })),
+    page,
+    pageSize: ALL_MESSAGES_PAGE,
+    total: count.results[0].total as number,
+    newest: newest.results[0].newest as string,
+  };
+}
+
+/** The marker alone, for noticing new messages cheaply. */
+export async function newestMessage(env: Env) {
+  const row = await env.DB.prepare(NEWEST).first<{ newest: string }>();
+  return { newest: row!.newest };
+}
+
+export async function getMessageContent(env: Env, id: string) {
+  const row = await env.DB.prepare(
+    `SELECT content FROM timeline WHERE id = ?1
+     UNION ALL SELECT content FROM messages WHERE id = ?1 LIMIT 1`,
+  ).bind(id).first<{ content: string }>();
+  return row ?? fail(404, "no such message");
+}
+
 function withOrigin<T extends { sender: string }>({ sender, ...rest }: T) {
   return { ...rest, from: sender, origin: HANDLE.test(sender) ? "local" : "remote" };
 }

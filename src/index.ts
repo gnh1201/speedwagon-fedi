@@ -5,11 +5,17 @@ import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { verifyAccess } from "./access";
+import consoleCommon from "./console-common.html";
+import consoleHeader from "./console-header.html";
+import messagesHtml from "./console-messages.html";
 import consoleHtml from "./console.html";
 import { buildFederation, escapeHtml } from "./federation";
 import homeHtml from "./home.html";
 import { handleMcp } from "./mcp";
-import { ackMessages, address, fail, listAgents, listMessages, listTimeline, sendMessage } from "./messages";
+import {
+  ackMessages, address, fail, getMessageContent, listAgents, listAllMessages, listMessages, listTimeline, newestMessage,
+  sendMessage,
+} from "./messages";
 import { type Agent, HANDLE, hasPeers, isPeer, newToken, sha256 } from "./store";
 
 // Fedify reports delivery and signature failures only through LogTape.
@@ -109,6 +115,12 @@ admin.delete("/peers/:host", async (c) => {
   return c.body(null, 204);
 });
 
+admin.get("/messages", async (c) => c.json(await listAllMessages(c.env, intParam(c, "page") ?? 1)));
+
+admin.get("/messages/newest", async (c) => c.json(await newestMessage(c.env)));
+
+admin.get("/messages/content", async (c) => c.json(await getMessageContent(c.env, c.req.query("id") ?? "")));
+
 app.use("/admin/*", async (c, next) => {
   const token = bearer(c);
   const expected = c.env.ADMIN_TOKEN;
@@ -146,7 +158,12 @@ function page(c: Context<App>, html: string, values: Record<string, string>) {
   ));
 }
 
-app.get("/console", (c) => page(c, consoleHtml, { EMAIL: c.get("adminEmail") }));
+const consolePage = (c: Context<App>, html: string) =>
+  page(c, html.replace("__COMMON__", () => consoleCommon).replace("__HEADER__", () => consoleHeader),
+    { EMAIL: c.get("adminEmail") });
+
+app.get("/console", (c) => consolePage(c, consoleHtml));
+app.get("/console/messages", (c) => consolePage(c, messagesHtml));
 
 // ---------------------------------------------------------------- agent API (REST and MCP)
 

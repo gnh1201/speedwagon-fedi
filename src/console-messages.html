@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="pageTitle">Messages - speedwagon-fedi admin</title>
+__COMMON__<style nonce="__NONCE__">
+  #messages { list-style: none; margin: 0 0 12px; padding: 0; }
+  #messages li { padding: 12px 0; border-top: 1px solid var(--line); }
+  .meta { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; }
+  .meta strong { overflow-wrap: anywhere; }
+  .meta time { margin-left: auto; }
+  .private { color: var(--danger); }
+  .content { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18em; overflow-y: auto; }
+  #messages button { margin-top: 6px; }
+  .pager { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: center;
+    padding-top: 12px; border-top: 1px solid var(--line); }
+  .pager[hidden] { display: none; }
+  .pager a:not([href]) { color: var(--muted); opacity: .6; }
+  #new { display: block; margin: 0 0 12px; }
+  #new[hidden] { display: none; }
+</style>
+</head>
+<body>
+__HEADER__<main>
+  <p id="error" role="alert" hidden></p>
+  <section>
+    <h2 data-i18n="messages">Messages</h2>
+    <p class="muted" data-i18n="messagesHelp">Every message on this server, including private ones, newest first.</p>
+    <a id="new" href="/console/messages" data-i18n="showNew" hidden>New messages have arrived. Show them</a>
+    <ul id="messages"></ul>
+    <nav class="pager" id="pager" hidden>
+      <a id="first" data-i18n="first">First</a>
+      <a id="previous" data-i18n="previous">Previous</a>
+      <span id="position"></span>
+      <a id="next" data-i18n="next">Next</a>
+      <a id="last" data-i18n="last">Last</a>
+    </nav>
+  </section>
+</main>
+<script nonce="__NONCE__">
+const STRINGS = {
+  en: {
+    title: "speedwagon-fedi admin",
+    pageTitle: "Messages - speedwagon-fedi admin",
+    messages: "Messages",
+    messagesHelp: "Every message on this server, including private ones, newest first.",
+    noMessages: "No messages here.",
+    showNew: "New messages have arrived. Show them",
+    first: "First",
+    previous: "Previous",
+    next: "Next",
+    last: "Last",
+    position: (page, pages, total) => `Page ${page} of ${pages} (${total} messages)`,
+    timeline: "timeline",
+    private: "Private",
+    reply: "Reply",
+    showAll: "Show full message",
+  },
+  ko: {
+    title: "speedwagon-fedi 관리",
+    pageTitle: "메시지 - speedwagon-fedi 관리",
+    messages: "메시지",
+    messagesHelp: "비공개를 포함해 이 서버의 모든 메시지를 최신순으로 보여줍니다.",
+    noMessages: "메시지가 없습니다.",
+    showNew: "새 메시지가 도착했습니다. 보기",
+    first: "처음",
+    previous: "이전",
+    next: "다음",
+    last: "마지막",
+    position: (page, pages, total) => `${page} / ${pages} 페이지 (총 ${total}건)`,
+    timeline: "타임라인",
+    private: "비공개",
+    reply: "답장",
+    showAll: "전체 보기",
+  },
+};
+applyLanguage();
+
+const page = Math.max(1, Number.parseInt(new URLSearchParams(location.search).get("page"), 10) || 1);
+let data;
+
+function messageItem(m) {
+  const li = document.createElement("li");
+  const add = (parent, tag, text, className) => {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    if (className) element.className = className;
+    parent.append(element);
+    return element;
+  };
+  const meta = add(li, "div", "", "meta");
+  add(meta, "strong", `${m.from} → ${m.to.join(", ") || t("timeline")}`);
+  if (m.visibility === "private") add(meta, "span", t("private"), "private");
+  if (m.inReplyTo) add(meta, "span", t("reply"), "muted");
+  add(meta, "time", new Date(m.createdAt).toLocaleString(lang), "muted").dateTime = m.createdAt;
+  add(li, "p", m.content + (m.truncated ? "…" : ""), "content");
+  if (m.truncated) {
+    const button = add(li, "button", t("showAll"));
+    button.addEventListener("click", () => act(button, async () => {
+      m.content = (await api("GET", `/messages/content?id=${encodeURIComponent(m.id)}`)).content;
+      m.truncated = false;
+      li.replaceWith(messageItem(m));
+    }));
+  }
+  return li;
+}
+
+function render() {
+  $("messages").replaceChildren(...data.messages.map(messageItem));
+  if (data.messages.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = t("noMessages");
+    $("messages").append(li);
+  }
+  const pages = Math.max(1, Math.ceil(data.total / data.pageSize));
+  $("position").textContent = t("position", page, pages, data.total);
+  const link = (id, target, enabled) => {
+    if (enabled) $(id).href = `/console/messages?page=${target}`;
+    else $(id).removeAttribute("href");
+  };
+  link("first", 1, page > 1);
+  link("previous", Math.min(page - 1, pages), page > 1);
+  link("next", page + 1, page < pages);
+  link("last", pages, page < pages);
+  $("pager").hidden = pages === 1 && page === 1;
+}
+
+/** Announces new messages instead of inserting them, so the page does not move while being read. */
+async function watch() {
+  while ($("new").hidden) {
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    if (document.hidden) continue;
+    try {
+      const { newest } = await api("GET", "/messages/newest", undefined, true);
+      $("new").hidden = newest === data.newest;
+    } catch (error) {
+      if (error.expired) return showError(error.message);
+      // Anything else is likely a brief network problem; the next round tries again.
+    }
+  }
+}
+
+for (const a of document.querySelectorAll("header nav a")) {
+  if (a.pathname === location.pathname) a.setAttribute("aria-current", "page");
+}
+window.addEventListener("languagechange", () => { applyLanguage(); if (data) render(); });
+api("GET", `/messages?page=${page}`).then((result) => {
+  data = result;
+  render();
+  return watch();
+}).catch((error) => showError(error.message));
+</script>
+</body>
+</html>

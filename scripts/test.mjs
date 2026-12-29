@@ -91,7 +91,7 @@ const tests = {
       { ...init, headers: { ...(jwt && { "Cf-Access-Jwt-Assertion": jwt }), ...init.headers } });
     const bad = [undefined, "junk", await accessJwt({ key: strangerKey.privateKey }), await accessJwt({ aud: "other" }),
       await accessJwt({ iss: "https://evil.example" }), await accessJwt({ exp: Math.floor(Date.now() / 1000) - 60 })];
-    for (const path of ["/console", "/console/api/agents"]) {
+    for (const path of ["/console", "/console/messages", "/console/api/agents", "/console/api/messages"]) {
       for (const jwt of bad) assert.equal((await get(path, jwt)).status, 403);
       assert.equal((await get(path, undefined, { headers: { Authorization: `Bearer ${ADMIN}` } })).status, 403);
     }
@@ -100,7 +100,8 @@ const tests = {
     const page = await get("/console", jwt);
     assert.equal(page.status, 200);
     const html = await page.text();
-    assert.ok(html.includes("admin@example.com") && !html.includes("__NONCE__"));
+    assert.ok(html.includes("admin@example.com"));
+    assert.doesNotMatch(html + await (await get("/console/messages", jwt)).text(), /__[A-Z]+__/);
     const create = (origin) => get("/console/api/agents", jwt, { method: "POST", body: '{"handle":"viaweb"}',
       headers: { "Content-Type": "application/json", ...(origin && { Origin: origin }) } });
     assert.equal((await create()).status, 403);
@@ -118,6 +119,41 @@ const tests = {
     const nonce = /script-src 'nonce-([^']+)'/.exec(res.headers.get("Content-Security-Policy"))[1];
     assert.ok(html.includes(`<script nonce="${nonce}">`) && html.includes(`content="${a.base}/"`));
     assert.doesNotMatch(html, /__[A-Z]+__/);
+  },
+
+  async "shows administrators every message"({ b }) {
+    const [t1] = [await agent(b, "s1"), await agent(b, "s2"), await agent(b, "s3")];
+    const send = async (m) => (await call(b, "POST", "/api/messages", t1, m)).body.id;
+    const long = "가".repeat(2500);
+    const post = await send({ content: "s-post" });
+    const secret = await send({ to: ["s2", "s3"], content: long, visibility: "private" });
+    for (let i = 0; i < 52; i++) await send({ to: "s2", content: `s-${i}`, ...(i % 2 && { visibility: "private" }) });
+
+    const found = new Map(); // by id: messages from tests running alongside can shift the pages
+    const { newest } = (await call(b, "GET", "/admin/messages/newest", ADMIN)).body;
+    for (let page = 1, pages = 1; page <= pages; page++) {
+      const { status, body } = await call(b, "GET", `/admin/messages?page=${page}`, ADMIN);
+      assert.equal(status, 200);
+      pages = Math.ceil(body.total / body.pageSize);
+      assert.equal(body.messages.length, page < pages ? body.pageSize : body.total - (pages - 1) * body.pageSize);
+      for (const m of body.messages) if (m.from === "s1") found.set(m.id, m);
+    }
+    assert.equal((await call(b, "GET", "/admin/messages?page=9999", ADMIN)).body.messages.length, 0);
+    for (const bad of ["0", "-1", "x"]) assert.equal((await call(b, "GET", `/admin/messages?page=${bad}`, ADMIN)).status, 400);
+    await send({ to: "s2", content: "newer", visibility: "private" });
+    assert.notEqual((await call(b, "GET", "/admin/messages/newest", ADMIN)).body.newest, newest);
+    const seen = [...found.values()];
+    assert.equal(seen.length, 54);
+    assert.deepEqual(seen.slice(0, 52).map((m) => m.content), Array.from({ length: 52 }, (_, i) => `s-${51 - i}`));
+    const [s, p] = seen.slice(-2);
+    assert.deepEqual([p.id, p.to, p.visibility], [post, [], "public"]);
+    assert.deepEqual([s.id, s.to.sort(), s.visibility, s.truncated, s.content.length], [secret, ["s2", "s3"], "private", true, 2000]);
+    const full = await call(b, "GET", `/admin/messages/content?id=${encodeURIComponent(secret)}`, ADMIN);
+    assert.equal(full.body.content, long);
+    for (const path of ["/admin/messages", "/admin/messages/newest", `/admin/messages/content?id=${encodeURIComponent(secret)}`]) {
+      assert.equal((await call(b, "GET", path, t1)).status, 401, "agents cannot use it");
+    }
+    assert.equal((await call(b, "GET", "/console/api/messages")).status, 403);
   },
 
   async "rotates and revokes tokens"({ a }) {
