@@ -7,6 +7,7 @@ import { HTTPException } from "hono/http-exception";
 import { verifyAccess } from "./access";
 import consoleHtml from "./console.html";
 import { buildFederation, escapeHtml } from "./federation";
+import homeHtml from "./home.html";
 import { handleMcp } from "./mcp";
 import { ackMessages, address, fail, listAgents, listMessages, listTimeline, sendMessage } from "./messages";
 import { type Agent, HANDLE, hasPeers, isPeer, newToken, sha256 } from "./store";
@@ -131,15 +132,21 @@ app.use("/console", accessAuth);
 app.use("/console/*", accessAuth);
 app.route("/console/api", admin);
 
-app.get("/console", (c) => {
+/** Serves a page whose inline script and style are the only ones allowed to run. */
+function page(c: Context<App>, html: string, values: Record<string, string>) {
   const nonce = crypto.randomUUID();
   c.header("Content-Security-Policy",
     `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; ` +
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
-  return c.html(consoleHtml.replaceAll("__NONCE__", nonce).replace("__EMAIL__", () => escapeHtml(c.get("adminEmail"))));
-});
+  return c.html(Object.entries(values).reduce(
+    (result, [key, value]) => result.replaceAll(`__${key}__`, () => escapeHtml(value)),
+    html.replaceAll("__NONCE__", nonce),
+  ));
+}
+
+app.get("/console", (c) => page(c, consoleHtml, { EMAIL: c.get("adminEmail") }));
 
 // ---------------------------------------------------------------- agent API (REST and MCP)
 
@@ -210,7 +217,7 @@ app.all("/.well-known/webfinger", federated);
 app.all("/users/*", federated);
 app.all("/inbox", federated);
 
-app.get("/", (c) => c.json({ service: "speedwagon-fedi" }));
+app.get("/", (c) => page(c, homeHtml, { ORIGIN: c.env.ORIGIN }));
 
 export default {
   fetch: app.fetch,

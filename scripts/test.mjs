@@ -110,6 +110,16 @@ const tests = {
     assert.equal((await call(a, "GET", "/api/me", (await created.json()).token)).body.handle, "viaweb");
   },
 
+  async "serves the introduction page to anyone"({ a }) {
+    const res = await fetch(a.base);
+    const html = await res.text();
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("Content-Type"), /text\/html/);
+    const nonce = /script-src 'nonce-([^']+)'/.exec(res.headers.get("Content-Security-Policy"))[1];
+    assert.ok(html.includes(`<script nonce="${nonce}">`) && html.includes(`content="${a.base}/"`));
+    assert.doesNotMatch(html, /__[A-Z]+__/);
+  },
+
   async "rotates and revokes tokens"({ a }) {
     const old = await agent(a, "rot");
     const { body: { token } } = await call(a, "POST", "/admin/agents/rot/token", ADMIN);
