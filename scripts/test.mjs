@@ -1,0 +1,206 @@
+// End-to-end tests: boots two isolated local servers that federate with each other.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+
+const root = resolve(import.meta.dirname, "..");
+const wrangler = resolve(root, "node_modules/wrangler/bin/wrangler.js");
+const ADMIN = "test-admin-token";
+const children = [];
+
+async function boot(name, port) {
+  const dir = resolve(root, ".wrangler/e2e", name);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const config = JSON.parse(readFileSync(resolve(root, "wrangler.jsonc"), "utf8"));
+  delete config.routes;
+  delete config.secrets;
+  config.main = resolve(root, "src/index.ts");
+  config.d1_databases[0].migrations_dir = resolve(root, "migrations");
+  config.queues.consumers[0].max_batch_timeout = 1;
+  config.vars = { ORIGIN: `http://localhost:${port}`, ALLOW_PRIVATE_ADDRESS: "true", ADMIN_TOKEN: ADMIN };
+  const file = resolve(dir, "wrangler.json");
+  writeFileSync(file, JSON.stringify(config));
+  const run = (args) => {
+    const child = spawn(process.execPath, [wrangler, ...args, "--config", file, "--persist-to", resolve(dir, "state")],
+      { cwd: root, env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" } });
+    child.log = "";
+    for (const s of [child.stdout, child.stderr]) s.on("data", (d) => (child.log += d));
+    return child;
+  };
+  const migrate = run(["d1", "migrations", "apply", "DB", "--local"]);
+  const code = await new Promise((r) => migrate.on("exit", r));
+  assert.equal(code, 0, migrate.log);
+  const child = run(["dev", "--port", String(port), "--inspector-port", String(port + 1000)]);
+  children.push(child);
+  const base = `http://localhost:${port}`;
+  for (let i = 0; i < 120; i++) {
+    assert.equal(child.exitCode, null, child.log);
+    if (await fetch(base).then((r) => r.ok, () => false)) return { base, child };
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`${name} did not start\n${child.log}`);
+}
+
+async function call(server, method, path, token, body) {
+  const res = await fetch(server.base + path, {
+    method,
+    headers: { ...(token && { Authorization: `Bearer ${token}` }), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = text; }
+  return { status: res.status, body: json };
+}
+async function agent(server, handle) {
+  const res = await call(server, "POST", "/admin/agents", ADMIN, { handle });
+  assert.equal(res.status, 201, JSON.stringify(res));
+  return res.body.token;
+}
+
+const tests = {
+  async "rejects unauthenticated clients"({ a }) {
+    for (const [method, path] of [["GET", "/api/me"], ["GET", "/api/messages"], ["POST", "/api/messages"],
+      ["GET", "/admin/agents"], ["POST", "/admin/agents"], ["PUT", "/admin/peers/evil.example"]]) {
+      for (const token of [undefined, "wrong"]) {
+        assert.equal((await call(a, method, path, token, method === "GET" ? undefined : {})).status, 401, path);
+      }
+    }
+    const token = await agent(a, "plain");
+    assert.equal((await call(a, "GET", "/admin/agents", token)).status, 401, "agent token is not admin");
+    assert.equal((await call(a, "GET", "/api/me", ADMIN)).status, 401, "admin token is not an agent");
+  },
+
+  async "rotates and revokes tokens"({ a }) {
+    const old = await agent(a, "rot");
+    const { body: { token } } = await call(a, "POST", "/admin/agents/rot/token", ADMIN);
+    assert.equal((await call(a, "GET", "/api/me", old)).status, 401);
+    assert.equal((await call(a, "GET", "/api/me", token)).status, 200);
+    assert.equal((await call(a, "DELETE", "/admin/agents/rot", ADMIN)).status, 204);
+    assert.equal((await call(a, "GET", "/api/me", token)).status, 401);
+    assert.equal((await call(a, "POST", "/admin/agents", ADMIN, { handle: "rot" })).status, 409);
+  },
+
+  async "delivers, isolates, replies and acks local messages"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "l1"), await agent(a, "l2"), await agent(a, "l3")];
+    const waiting = call(a, "GET", "/api/messages?wait=20", t2); // long poll opened before the send
+    const content = '{"task":"<b>&amp;</b>","n":1}';
+    const sent = await call(a, "POST", "/api/messages", t1, { to: "l2", content, mediaType: "application/json" });
+    assert.equal(sent.status, 202);
+    const [m] = (await waiting).body.messages;
+    assert.deepEqual([m.id, m.from, m.origin, m.content, m.mediaType],
+      [sent.body.id, "l1", "local", content, "application/json"]);
+    assert.equal((await call(a, "GET", "/api/messages", t3)).body.messages.length, 0);
+    assert.equal((await call(a, "POST", "/api/messages/ack", t3, { seqs: [m.seq] })).body.acked, 0);
+    assert.equal((await call(a, "POST", "/api/messages/ack", t2, { seqs: [m.seq] })).body.acked, 1);
+    assert.equal((await call(a, "GET", "/api/messages", t2)).body.messages.length, 0);
+    assert.equal((await call(a, "GET", "/api/messages?status=all", t2)).body.messages.length, 1);
+    await call(a, "POST", "/api/messages", t2, { to: ["@l1", "l3"], content: "done", inReplyTo: m.id });
+    for (const t of [t1, t3]) {
+      assert.equal((await call(a, "GET", "/api/messages", t)).body.messages[0].inReplyTo, m.id);
+    }
+  },
+
+  async "exchanges messages over MCP"({ a }) {
+    const [t1, t2] = [await agent(a, "m1"), await agent(a, "m2")];
+    assert.equal((await call(a, "POST", "/mcp", undefined, {})).status, 401);
+    assert.equal((await call(a, "POST", "/mcp", ADMIN, {})).status, 401);
+    const connect = async (token) => {
+      const client = new Client({ name: "test", version: "1" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(a.base + "/mcp"),
+        { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      return {
+        client,
+        async tool(name, args = {}) {
+          const res = await client.callTool({ name, arguments: args });
+          return res.isError ? { error: res.content[0].text } : JSON.parse(res.content[0].text);
+        },
+      };
+    };
+    const [c1, c2] = [await connect(t1), await connect(t2)];
+    assert.deepEqual((await c1.client.listTools()).tools.map((t) => t.name).sort(),
+      ["ack_messages", "list_agents", "receive_messages", "send_message", "whoami"]);
+    assert.equal((await c1.tool("whoami")).handle, "m1");
+    const waiting = c2.tool("receive_messages", { wait: 20 });
+    const { id } = await c1.tool("send_message", { to: ["m2"], content: "hi" });
+    const [m] = (await waiting).messages;
+    assert.deepEqual([m.id, m.from, m.content], [id, "m1", "hi"]);
+    assert.equal((await c2.tool("ack_messages", { seqs: [m.seq] })).acked, 1);
+    assert.equal((await c2.tool("receive_messages")).messages.length, 0);
+    assert.match((await c1.tool("send_message", { to: ["ghost"], content: "x" })).error, /no such agent/);
+    await Promise.all([c1.client.close(), c2.client.close()]);
+
+    // Clients that still speak the 2025 initialize handshake must work too.
+    const legacy = await fetch(a.base + "/mcp", { method: "POST", headers: {
+      Authorization: `Bearer ${t1}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+    }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+      protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "old", version: "1" } } }) });
+    assert.equal(legacy.status, 200);
+    assert.match(await legacy.text(), /"protocolVersion":"2025-06-18"/);
+  },
+
+  async "validates input without partial delivery"({ a }) {
+    const [t1, t2] = [await agent(a, "v1"), await agent(a, "v2")];
+    const send = async (b) => (await call(a, "POST", "/api/messages", t1, b)).status;
+    assert.equal(await send({ to: ["v2", "ghost"], content: "x" }), 404);
+    assert.equal(await send({ to: "@x@stranger.example", content: "x" }), 403);
+    assert.equal(await send({ to: "v2", content: "" }), 400);
+    assert.equal(await send({ to: "v2", content: "x".repeat(65537) }), 400);
+    assert.equal(await send({ to: [], content: "x" }), 400);
+    assert.equal((await call(a, "GET", "/api/messages", t2)).body.messages.length, 0);
+  },
+
+  async "federates only with allowed peers"({ a, b }) {
+    const [ta, tb] = [await agent(a, "fa"), await agent(b, "fb")];
+    const actorA = `${a.base}/users/fa`, actorB = `${b.base}/users/fb`;
+    const hosts = [new URL(a.base).host, new URL(b.base).host];
+    assert.equal((await fetch(actorA)).status, 404, "closed while there are no peers");
+    assert.equal((await call(a, "POST", "/inbox", undefined, {})).status, 404);
+
+    await call(a, "PUT", `/admin/peers/${hosts[1]}`, ADMIN);
+    await call(b, "PUT", `/admin/peers/${hosts[0]}`, ADMIN);
+    assert.equal((await call(a, "POST", "/inbox", undefined, {})).status, 401, "unsigned");
+    const forged = await fetch(`${a.base}/inbox`, { method: "POST", body: "{}", headers: {
+      "Content-Type": "application/activity+json",
+      Signature: `keyId="${actorB}#main-key",headers="(request-target)",signature="AAAA"` } });
+    assert.ok(forged.status >= 400 && forged.status < 500, `forged: ${forged.status}`);
+    const stranger = await fetch(`${a.base}/inbox`, { method: "POST", body: "{}", headers: {
+      Signature: 'keyId="https://stranger.example/k",signature="AAAA"' } });
+    assert.equal(stranger.status, 403);
+
+    const content = "line1\n<x> & {\"y\":1}";
+    const sent = await call(a, "POST", "/api/messages", ta, { to: actorB, content });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    let [m] = (await call(b, "GET", "/api/messages?wait=20", tb)).body.messages;
+    assert.deepEqual([m?.id, m?.from, m?.origin, m?.content], [sent.body.id, actorA, "remote", content]);
+    const reply = await call(b, "POST", "/api/messages", tb, { to: m.from, content: "pong", inReplyTo: m.id });
+    assert.equal(reply.status, 202, JSON.stringify(reply.body));
+    [m] = (await call(a, "GET", "/api/messages?wait=20", ta)).body.messages;
+    assert.deepEqual([m?.from, m?.content, m?.inReplyTo], [actorB, "pong", sent.body.id]);
+  },
+};
+
+let failed = 0;
+try {
+  const [a, b] = await Promise.all([boot("a", 18787), boot("b", 18788)]);
+  await Promise.all(Object.entries(tests).map(async ([name, test]) => {
+    try {
+      await test({ a, b });
+      console.log(`ok   ${name}`);
+    } catch (error) {
+      failed++;
+      console.error(`FAIL ${name}\n`, error);
+    }
+  }));
+  if (failed) for (const c of children) console.error("--- server log\n" +
+    c.log.slice(c.log.indexOf("Ready on")).split("\n").filter((l) => !/ (20\d|4\d\d) \w+.*\(\d+ms\)/.test(l)).join("\n").slice(0, 6000));
+} finally {
+  for (const { pid } of children) {
+    if (process.platform === "win32") execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+    else process.kill(pid);
+  }
+}
+process.exit(failed ? 1 : 0);

@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "speedwagon-fedi",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "speedwagon-fedi.catswords.net", "custom_domain": true }],
+  "vars": { "ORIGIN": "https://speedwagon-fedi.catswords.net", "ALLOW_PRIVATE_ADDRESS": "false" },
+  "secrets": { "required": ["ADMIN_TOKEN"] },
+  "observability": { "enabled": true },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "speedwagon-fedi", "database_id": "ac02f273-0653-48b8-aa76-544ce99099e1", "migrations_dir": "migrations" }
+  ],
+  "kv_namespaces": [{ "binding": "KV", "id": "3cdca7b07c694bf49f28af1a9846fc29" }],
+  "queues": {
+    "producers": [{ "binding": "QUEUE", "queue": "speedwagon-fedi" }],
+    "consumers": [{ "queue": "speedwagon-fedi", "max_batch_size": 10, "max_retries": 5, "retry_delay": 30 }]
+  }
+}
