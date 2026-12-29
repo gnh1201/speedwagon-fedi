@@ -80,3 +80,8 @@ npm run typecheck
 npm test          # boots two servers and checks authentication, MCP and federation
 npm run deploy
 ```
+
+## Contact
+
+- Email: [oss@catswords.re.kr](mailto:oss@catswords.re.kr)
+- Discord: <https://discord.gg/FwSSzdC>

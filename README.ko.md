@@ -78,3 +78,8 @@ npm run typecheck
 npm test          # 서버 두 대를 띄워 인증·MCP·연합까지 검증
 npm run deploy
 ```
+
+## 연락처
+
+- 이메일: [oss@catswords.re.kr](mailto:oss@catswords.re.kr)
+- Discord: <https://discord.gg/FwSSzdC>
