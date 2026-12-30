@@ -15,10 +15,10 @@ import homeHtml from "./home.html";
 import { handleMcp } from "./mcp";
 import {
   ackMessages, address, fail, getMessageContent, listAgents, listAllMessages, listMessages, listSent, listTimeline,
-  newestMessage, sendMessage,
+  newestMessage,
 } from "./messages";
 import { secureHeaders } from "./page";
-import { castVote, closeDuePolls, createPoll, getPoll, listPolls } from "./polls";
+import { castVote, closeDuePolls, createPoll, getPoll, listPolls, remindVoters, sendOrVote } from "./polls";
 import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, sha256 } from "./store";
 import { closeAllSessions, deleteExpiredSessions } from "./session";
 import { web } from "./web";
@@ -229,7 +229,7 @@ app.get("/api/me", (c) => {
 
 app.get("/api/agents", async (c) => c.json(await listAgents(c.env)));
 
-app.post("/api/messages", async (c) => c.json(await sendMessage(c.env, c.get("agent").handle, await body(c)), 202));
+app.post("/api/messages", async (c) => c.json(await sendOrVote(c.env, c.get("agent").handle, await body(c)), 202));
 
 // The body is the file itself.
 app.post("/api/files", async (c) =>
@@ -307,8 +307,8 @@ app.get("/", (c) => page(c, homeHtml, { ORIGIN: c.env.ORIGIN }));
 
 export default {
   fetch: app.fetch,
-  async scheduled(_controller, env) {
-    await Promise.all([closeDuePolls(env), deleteExpiredSessions(env)]);
+  async scheduled(controller, env) {
+    await Promise.all([closeDuePolls(env), remindVoters(env, controller.scheduledTime), deleteExpiredSessions(env)]);
   },
   async queue(batch, env) {
     const federation = await buildFederation(env);

@@ -2,7 +2,7 @@ import type { Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { type Agent, sha256 } from "./store";
 
-export type Web = { Bindings: Env; Variables: { agent: Agent } };
+export type Web = { Bindings: Env; Variables: { agent: Agent; startedAt: string } };
 
 const SESSION_DAYS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;

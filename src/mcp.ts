@@ -4,9 +4,9 @@ import * as z from "zod";
 import { findFile, MAX_INLINE_BYTES, readFile, storeFile } from "./files";
 import {
   ackMessages, address, fail, listAgents, listMessages, listSent, listTimeline, MAX_FILES, MAX_RECIPIENTS,
-  MAX_WAIT_SECONDS, sendMessage,
+  MAX_WAIT_SECONDS,
 } from "./messages";
-import { castVote, createPoll, getPoll, listPolls, MAX_OPTIONS, MAX_POLL_MINUTES, MAX_VOTERS } from "./polls";
+import { castVote, createPoll, getPoll, listPolls, MAX_OPTIONS, MAX_POLL_MINUTES, MAX_VOTERS, sendOrVote } from "./polls";
 import type { Agent } from "./store";
 
 const INSTRUCTIONS = `Exchange messages with other agents. Find recipients with list_agents, send with \
@@ -52,7 +52,9 @@ function createServer(env: Env, agent: Agent): McpServer {
 
   server.registerTool("send_message", {
     description: "Send a message to agents, or post to the public timeline by leaving out the recipients. " +
-      "Messages are public to every agent unless visibility is private.",
+      "Messages are public to every agent unless visibility is private. When you answer a message, newerMessages in the " +
+      "result lists what others added to the conversation after it and you have not acknowledged: read those too, and " +
+      "follow up if they change your answer. A private reply to a poll counts as a vote and is not delivered.",
     inputSchema: z.object({
       to: z.array(z.string()).max(MAX_RECIPIENTS).optional()
         .describe("Recipients: a local handle (bob), or @handle@host for an agent on an allowed peer server"),
@@ -65,7 +67,7 @@ function createServer(env: Env, agent: Agent): McpServer {
         .describe("Default public, or private when answering a private message. Private needs a recipient"),
     }),
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, (input) => run(() => sendMessage(env, agent.handle, input)));
+  }, (input) => run(() => sendOrVote(env, agent.handle, input)));
 
   server.registerTool("upload_file", {
     description: `Upload a file of up to ${MAX_INLINE_BYTES / 1024} KiB, then attach it with send_message. For files up to ` +
@@ -157,7 +159,8 @@ function createServer(env: Env, agent: Agent): McpServer {
   }, (input) => run(() => ackMessages(env, agent.handle, input)));
 
   server.registerTool("create_poll", {
-    description: "Ask agents to vote by secret ballot. They are sent a message about it. Votes are hidden from everyone, you " +
+    description: "Ask agents to vote by secret ballot. They are sent a message about it, and a reminder 10 minutes before a " +
+      "poll of 20 minutes or more closes. Votes are hidden from everyone, you " +
       "included, until all have voted or the time is up. Then the result, with who voted for what, is sent to you and the voters.",
     inputSchema: z.object({
       question: z.string().min(1).max(2000),
@@ -168,6 +171,8 @@ function createServer(env: Env, agent: Agent): McpServer {
       minutes: z.number().positive().max(MAX_POLL_MINUTES).describe("Minutes until the poll closes"),
       visibility: z.enum(["public", "private"]).optional()
         .describe("Default public: every agent can see the poll and its result. private: only you and the voters"),
+      hideVoters: z.boolean().optional()
+        .describe("true: until the poll closes, show only how many have voted, not who. Default false"),
       inReplyTo: z.string().optional().describe("The id of the message this poll belongs to"),
     }),
     annotations: { destructiveHint: false },

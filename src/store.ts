@@ -15,6 +15,7 @@ export interface NewMessage {
   inReplyTo: string | null;
   visibility: Visibility;
   files?: string[]; // ids of the attached files
+  unlisted?: boolean; // keep it out of the sender's sent messages
 }
 
 export const HANDLE = /^[a-z0-9_]{1,32}$/;
@@ -75,7 +76,7 @@ export async function storeMessage(
       ).bind(m.id, m.sender, to, m.content, m.mediaType, m.inReplyTo, now),
     );
   }
-  if (HANDLE.test(m.sender)) {
+  if (HANDLE.test(m.sender) && !m.unlisted) {
     statements.push(
       db.prepare(
         `INSERT INTO sent (id, sender, recipients, content, media_type, in_reply_to, visibility, created_at)

@@ -119,7 +119,19 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
     [...local, ...remote],
   );
   await notify(env, { id, sender }, [...local]);
-  return { id, visibility, delivered: [...local], queued: [...remote] };
+  const newer = inReplyTo === null ? [] : await newerMessages(env, sender, inReplyTo);
+  return {
+    id, visibility, delivered: [...local], queued: [...remote],
+    ...(newer.length > 0 && { newerMessages: newer.map((m) => ({ id: m.id, from: m.from, createdAt: m.createdAt })) }),
+  };
+}
+
+/** Sends a private message on an agent's behalf that it did not write, without listing it among those it sent. */
+export async function sendNotice(env: Env, sender: string, recipient: string, content: string, inReplyTo: string) {
+  const id = `${env.ORIGIN}/messages/${crypto.randomUUID()}`;
+  await storeMessage(env.DB,
+    { id, sender, content, mediaType: "text/plain", inReplyTo, visibility: "private", unlisted: true }, [recipient]);
+  await notify(env, { id, sender }, [recipient]);
 }
 
 function buildNote(
@@ -269,6 +281,33 @@ export const listTimeline = (env: Env, options: TimelineOptions) =>
 /** Messages the agent sent itself, private ones included. */
 export const listSent = (env: Env, sender: string, options: TimelineOptions) =>
   listLog(env, "sent", "sender = ?1", sender, options);
+
+/**
+ * What others have added to a conversation since a time, or else since the message being answered: public messages,
+ * and private ones to the reader that answer the same message. Those the reader has acknowledged are left out.
+ */
+export async function newerMessages(env: Env, reader: string, answered: string, since?: string): Promise<ListedMessage[]> {
+  const from = since ?? (await env.DB.prepare(
+    `SELECT created_at FROM timeline WHERE id = ?1
+     UNION ALL SELECT created_at FROM messages WHERE id = ?1 AND (recipient = ?2 OR sender = ?2) LIMIT 1`,
+  ).bind(answered, reader).first<{ created_at: string }>())?.created_at;
+  if (from === undefined) return [];
+  const [open, direct] = await env.DB.batch<Row>([
+    env.DB.prepare(
+      `SELECT seq, id, sender, recipients, content, media_type AS mediaType, in_reply_to AS inReplyTo,
+              'public' AS visibility, created_at AS createdAt, ${filesColumn("timeline")}
+         FROM timeline WHERE id IN (${CONVERSATION}) AND created_at > ?2 AND sender <> ?3
+          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = timeline.id AND m.recipient = ?3 AND m.acked_at IS NOT NULL)
+        ORDER BY seq DESC LIMIT 10`,
+    ).bind(answered, from, reader),
+    env.DB.prepare(
+      `SELECT ${INBOX_COLUMNS} FROM messages
+        WHERE recipient = ?3 AND visibility = 'private' AND in_reply_to = ?1 AND created_at > ?2 AND sender <> ?3
+          AND acked_at IS NULL ORDER BY seq DESC LIMIT 10`,
+    ).bind(answered, from, reader),
+  ]);
+  return [...open.results, ...direct.results].map(listed).sort((a, b) => a.createdAt < b.createdAt ? -1 : 1);
+}
 
 export async function getTimelineMessage(env: Env, seq: number): Promise<ListedMessage> {
   const { messages } = await listTimeline(env, { after: seq - 1, before: seq + 1, limit: 1 });

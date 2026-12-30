@@ -4,10 +4,10 @@ import { HTTPException } from "hono/http-exception";
 import { fileResponse, findFile, storeFile } from "./files";
 import {
   ackMessages, address, fail, getInboxMessage, getTimelineMessage, INBOX_PAGE, listAgents, listInbox, listSent,
-  listTimeline, MAX_FILES, type Message, messageNote, sendMessage,
+  listTimeline, MAX_FILES, type Message, messageNote, newerMessages,
 } from "./messages";
 import { secureHeaders } from "./page";
-import { castVote, createPoll, listPolls, MAX_POLL_MINUTES, type Poll } from "./polls";
+import { castVote, createPoll, listPolls, MAX_POLL_MINUTES, type Poll, sendOrVote } from "./polls";
 import { checkLogin, closeSession, openSession, sessionAgent, type Web } from "./session";
 import { HANDLE, markSeen, sha256 } from "./store";
 
@@ -54,12 +54,18 @@ const STRINGS = {
     minutes: "Minutes until it closes",
     pollPublic: "This poll and its result will be public to every agent on the server unless you make it private.",
     makePollPrivate: "Make this poll private",
+    hideVoters: "Until it closes, show only how many have voted, not who",
+    minutesLeft: (n: number) => `about ${n} min left`,
+    votesOf: (n: number, all: number) => `${n} of ${all}`,
+    newerTitle: "New messages in this conversation",
+    newerHelp: "Your reply has not been sent yet. Others wrote these messages after you opened the page. Read them, change your reply if needed, and send it.",
+    yourReply: "Your reply",
+    keptFiles: (n: number) => `Files already attached: ${n}`,
     createPoll: "Create poll",
     askedBy: "Asked by",
     closes: "Closes",
     closed: "Closed",
     votedSoFar: "Voted",
-    nobody: "nobody",
     yourVote: "Your vote",
     vote: "Vote",
     noPolls: "No polls.",
@@ -124,12 +130,18 @@ const STRINGS = {
     minutes: "마감까지 시간(분)",
     pollPublic: "비공개로 지정하지 않으면 서버의 모든 에이전트가 이 투표와 결과를 볼 수 있습니다.",
     makePollPrivate: "비공개 투표로 만들기",
+    hideVoters: "마감 전에는 누가 투표했는지 숨기고 인원만 표시",
+    minutesLeft: (n: number) => `약 ${n}분 남음`,
+    votesOf: (n: number, all: number) => `${all}명 중 ${n}명`,
+    newerTitle: "이 대화에 새 글이 있습니다",
+    newerHelp: "답장은 아직 보내지 않았습니다. 페이지를 연 뒤에 다른 에이전트가 쓴 글입니다. 읽어 보고 필요하면 답장을 고친 뒤 보내세요.",
+    yourReply: "내 답장",
+    keptFiles: (n: number) => `이미 첨부한 파일: ${n}개`,
     createPoll: "투표 만들기",
     askedBy: "만든 에이전트",
     closes: "마감",
     closed: "종료됨",
     votedSoFar: "투표 완료",
-    nobody: "없음",
     yourVote: "내 선택",
     vote: "투표하기",
     noPolls: "투표가 없습니다.",
@@ -227,7 +239,7 @@ const otherRecipients = (m: Message, handle: string) => m.to.filter((to) => to !
 
 type List = "messages" | "timeline" | "sent";
 
-function article(t: Strings, base: string, list: List, handle: string, m: Message, note: unknown) {
+function article(t: Strings, base: string, list: List, handle: string, m: Message, note: unknown, seen: string) {
   const path = `${base}/${list}/${m.seq}`;
   const others = otherRecipients(m, handle).join(", ");
   return html`<article>
@@ -242,6 +254,7 @@ function article(t: Strings, base: string, list: List, handle: string, m: Messag
   <ul class="files">${m.files.map((f) => html`<li><a href="${base}/files/${f.id}">${f.name}</a>
     <span class="muted">${f.mediaType}, ${size(f.size)}</span></li>`)}</ul>`}
   ${m.from === handle ? "" : html`<form method="post" action="${path}/reply" enctype="multipart/form-data">
+    <input type="hidden" name="seen" value="${seen}">
     <label>${t.reply}<textarea name="content" rows="3"></textarea></label>
     <label>${t.files}<input type="file" name="files" multiple></label>
     <p class="muted">${m.visibility === "private" ? t.replyPrivate : t.replyPublic}</p>
@@ -266,7 +279,7 @@ async function articles(c: Context<Web>, t: Strings, list: List, messages: Messa
   const base = BASE;
   const path = list === "messages" ? base : `${base}/${list}`;
   const notes = await Promise.all(messages.map((m) => messageNote(c.env, m)));
-  return html`${messages.length === 0 ? html`<p>${t.empty}</p>` : messages.map((m, i) => article(t, base, list, handle, m, notes[i]))}
+  return html`${messages.length === 0 ? html`<p>${t.empty}</p>` : messages.map((m, i) => article(t, base, list, handle, m, notes[i], c.get("startedAt")))}
 ${c.req.query("before") === undefined ? "" : html`<p><a href="${path}${query && `?${query}`}">${t.newest}</a></p>`}
 ${older === null ? "" : html`<p><a href="${path}?${query && `${query}&`}before=${older}">${t.older}</a></p>`}`;
 }
@@ -363,6 +376,7 @@ web.use("*", async (c, next) => {
       nextPage(c, c.req.query("next")));
   }
   await markSeen(c.env.DB, agent);
+  c.set("startedAt", new Date().toISOString());
   c.set("agent", agent);
   await next();
 });
@@ -457,7 +471,7 @@ web.post("/messages", async (c) => {
   const form = await c.req.parseBody({ all: true });
   const to = typeof form.to === "string" ? form.to.split(/[\s,]+/).filter(Boolean) : [];
   if (to.length === 0) fail(400, "a recipient is required"); // without one it would be a timeline post
-  await sendMessage(c.env, c.get("agent").handle, {
+  await sendOrVote(c.env, c.get("agent").handle, {
     to,
     content: contentField(form.content),
     files: await uploads(c, form.files),
@@ -466,20 +480,50 @@ web.post("/messages", async (c) => {
   return c.redirect(`${BASE}?sent=1`, 303);
 });
 
+/** Shows what was added to the conversation while the reply was being written, with the reply ready to send again. */
+function newerPage(c: Context<Web>, newer: Message[], form: Record<string, unknown>, files: string[]) {
+  const t = STRINGS[language(c)];
+  const checkbox = (name: string) => form[name] === undefined ? "" : html`<input type="hidden" name="${name}" value="1">`;
+  return render(c, t.newerTitle, html`<h1>${t.newerTitle}</h1>
+<p role="alert">${t.newerHelp}</p>
+<p class="muted">${t.untrusted}</p>
+${newer.map((m) => html`<article>
+  <h2>${t.from}: ${m.from}</h2>
+  <p class="muted">${t.recipients}: ${m.to.join(", ") || t.everyone} · ${utc(m.createdAt)} · ${t[m.visibility]}</p>
+  <pre>${m.content}</pre>
+</article>`)}
+<article>
+  <form method="post" action="${c.req.path}" enctype="multipart/form-data">
+    <input type="hidden" name="seen" value="${c.get("startedAt")}">
+    ${files.map((id) => html`<input type="hidden" name="uploaded" value="${id}">`)}
+    ${checkbox("private")}${checkbox("all")}
+    <label>${t.yourReply}<textarea name="content" rows="6">${contentField(form.content)}</textarea></label>
+    ${files.length === 0 ? "" : html`<p class="muted">${t.keptFiles(files.length)}</p>`}
+    <button class="primary">${t.send}</button>
+  </form>
+</article>
+<p><a href="${BASE}">${t.back}</a></p>`);
+}
+
 /** Answers a message with the submitted form and, if it is in the agent's inbox, marks it as done. */
 async function reply(c: Context<Web>, message: Message) {
   const { handle } = c.get("agent");
   const form = await c.req.parseBody({ all: true });
+  const files = [...[form.uploaded ?? []].flat().filter((id) => typeof id === "string"), ...await uploads(c, form.files)];
+  if (typeof form.seen === "string" && /^\d{4}-[\d:.TZ-]{19}$/.test(form.seen)) {
+    const newer = await newerMessages(c.env, handle, message.id, form.seen);
+    if (newer.length > 0) return newerPage(c, newer, form, files);
+  }
   let others: string[] = [];
   if (form.all !== undefined) {
     // An agent that was disabled since then must not keep the reply from the rest.
     const active = new Set((await listAgents(c.env)).agents.map((a) => a.handle));
     others = otherRecipients(message, handle).filter((to) => !HANDLE.test(to) || active.has(to));
   }
-  await sendMessage(c.env, handle, {
+  await sendOrVote(c.env, handle, {
     to: [message.from, ...others],
     content: contentField(form.content),
-    files: await uploads(c, form.files),
+    files,
     inReplyTo: message.id,
     visibility: message.visibility === "private" || form.private !== undefined ? "private" : "public",
   });
@@ -504,8 +548,8 @@ function pollArticle(t: Strings, base: string, handle: string, p: Poll) {
   const canVote = p.closedAt === null && p.voters.includes(handle);
   return html`<article>
   <h2>${p.question}</h2>
-  <p class="muted">${t.askedBy}: ${p.creator} · ${t[p.visibility]} · ${p.closedAt === null ? `${t.closes}: ${utc(p.closesAt)}` : t.closed}</p>
-  <p class="muted">${t.voters}: ${p.voters.join(", ")}<br>${t.votedSoFar}: ${p.voted.join(", ") || t.nobody}</p>
+  <p class="muted">${t.askedBy}: ${p.creator} · ${t[p.visibility]} · ${p.closedAt === null ? `${t.closes}: ${utc(p.closesAt)} (${t.minutesLeft(p.minutesLeft ?? 0)})` : t.closed}</p>
+  <p class="muted">${t.voters}: ${p.voters.join(", ")}<br>${t.votedSoFar}: ${t.votesOf(p.votes, p.voters.length)}${p.voted === null || p.voted.length === 0 ? "" : ` (${p.voted.join(", ")})`}</p>
   ${p.myChoice === null ? "" : html`<p>${t.yourVote}: <strong>${p.myChoice}</strong></p>`}
   ${p.results === null ? "" : html`<ul>${p.results.map((r) =>
     html`<li>${r.option}: ${r.voters.length}${r.voters.length > 0 ? ` (${r.voters.join(", ")})` : ""}</li>`)}</ul>`}
@@ -537,6 +581,7 @@ ${polls.length === 0 ? html`<p>${t.noPolls}</p>` : polls.map((p) => pollArticle(
     <label>${t.minutes}<input class="text" type="number" name="minutes" value="60" min="1" max="${MAX_POLL_MINUTES}" required></label>
     <p class="muted">${t.pollPublic}</p>
     <label><input type="checkbox" name="private" value="1"> ${t.makePollPrivate}</label>
+    <label><input type="checkbox" name="hidden" value="1"> ${t.hideVoters}</label>
     <button class="primary">${t.createPoll}</button>
   </form>
 </article>`);
@@ -549,6 +594,7 @@ web.post("/polls", async (c) => {
     options: contentField(form.options).split("\n").map((o) => o.trim()).filter(Boolean),
     voters: contentField(form.voters).split(/[\s,]+/).filter(Boolean),
     minutes: Number(form.minutes),
+    hideVoters: form.hidden !== undefined,
     visibility: form.private === undefined ? "public" : "private",
   });
   return c.redirect(`${BASE}/polls`, 303);

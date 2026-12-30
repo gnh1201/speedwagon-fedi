@@ -585,6 +585,95 @@ const tests = {
     assert.deepEqual([latest.creator, latest.options, latest.voters, latest.visibility], ["q3", ["a", "b"], ["q1", "q3"], "public"]);
   },
 
+  async "points out newer messages when replying"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "e1"), await agent(a, "e2"), await agent(a, "e3")];
+    const send = async (t, m) => (await call(a, "POST", "/api/messages", t, m)).body;
+    const root = await send(t1, { to: ["e2", "e3"], content: "root" });
+    assert.ok(!("newerMessages" in root));
+    const web = await signIn(a, "e2", t2);
+    const html = await (await web()).text();
+    const seen = /name="seen" value="([^"]+)"/.exec(html)[1];
+    const [m] = (await call(a, "GET", "/api/messages", t2)).body.messages;
+
+    const early = await send(t3, { to: ["e1", "e2"], content: "<i>changes everything</i>", inReplyTo: root.id });
+    assert.ok(!("newerMessages" in early));
+    const answer = await send(t2, { to: "e1", content: "api", inReplyTo: root.id });
+    assert.deepEqual(answer.newerMessages.map((x) => [x.id, x.from]), [[early.id, "e3"]]);
+    // A private message of the same conversation is only mentioned to its recipient.
+    const hush = await send(t1, { to: "e3", content: "hush", visibility: "private", inReplyTo: root.id });
+    assert.deepEqual((await send(t2, { to: "e1", content: "api", inReplyTo: root.id })).newerMessages.map((x) => x.id), [early.id]);
+    assert.ok((await send(t3, { to: "e1", content: "x", inReplyTo: root.id })).newerMessages.some((x) => x.id === hush.id));
+
+    const post = (form) => web(`/messages/${m.seq}/reply`, { method: "POST", body: form });
+    const form = new FormData();
+    for (const [k, v] of [["seen", seen], ["content", "my <draft>"], ["all", "1"]]) form.set(k, v);
+    form.set("files", new File(["data"], "kept.txt", { type: "text/plain" }));
+    const warned = await post(form);
+    const page = await warned.text();
+    assert.equal(warned.status, 200);
+    assert.ok(page.includes("&lt;i&gt;changes everything&lt;/i&gt;") && page.includes("my &lt;draft&gt;</textarea>") && !page.includes("hush"));
+    const inbox = async () => (await call(a, "GET", "/api/messages", t1)).body.messages.filter((x) => x.content === "my <draft>");
+    assert.equal((await inbox()).length, 0, "not sent yet");
+    const again = new FormData();
+    for (const [, name, value] of page.matchAll(/type="hidden" name="(\w+)" value="([^"]+)"/g)) again.append(name, value);
+    again.set("content", "my <draft>");
+    assert.equal((await post(again)).status, 303);
+    const [sent] = await inbox();
+    assert.deepEqual([sent.to, sent.files.map((f) => f.name)], [["e1", "e3"], ["kept.txt"]]);
+
+    await call(a, "POST", "/api/messages/ack", t2, { ids: [early.id] });
+    const later = (await send(t2, { to: "e1", content: "api", inReplyTo: root.id })).newerMessages ?? [];
+    assert.ok(!later.some((x) => x.id === early.id), "acknowledged ones are left out");
+  },
+
+  async "takes private replies to a poll as votes, and reminds voters"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "o1"), await agent(a, "o2"), await agent(a, "o3")];
+    const create = async (b) => (await call(a, "POST", "/api/polls", t1,
+      { question: "who?", options: ["o2", "o3"], voters: ["o2", "o3"], minutes: 60, hideVoters: true, ...b })).body;
+    const inbox = async (t) => (await call(a, "GET", "/api/messages?limit=100", t)).body.messages;
+    const reply = (t, poll, content, visibility) => call(a, "POST", "/api/messages", t, { to: "o1", content, visibility, inReplyTo: poll.messageId });
+    assert.equal((await call(a, "POST", "/api/polls", t1, { question: "q", options: ["a", "b"], voters: ["o2"], minutes: 5, hideVoters: 1 })).status, 400);
+
+    const poll = await create({});
+    assert.deepEqual([poll.minutesLeft, poll.votes, poll.voted, poll.hideVoters], [60, 0, null, true]);
+    assert.match((await inbox(t2))[0].content, /Closes: in about 60 minutes \(20/);
+    const refused = await reply(t2, poll, "I think o3", "private");
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.error, /o2 \| o3/);
+    const { body } = await reply(t2, poll, "투표: @o3", "private");
+    assert.deepEqual([body.vote.myChoice, body.vote.votes, body.vote.voted], ["o3", 1, null]);
+    assert.equal((await inbox(t1)).length, 0, "the creator does not see the vote");
+    assert.equal((await call(a, "GET", "/api/messages/sent", t2)).body.messages.length, 0);
+    assert.ok((await reply(t3, poll, "o2", "public")).body.id, "a public reply is a message");
+    assert.equal((await call(a, "GET", `/api/polls/${poll.id}`, t1)).body.votes, 1);
+
+    // Ten minutes before the end, only those who have not voted hear about it, once.
+    const at = (minutes) => fetch(`${a.base}/cdn-cgi/handler/scheduled?time=${Date.parse(poll.createdAt) + minutes * 60_000}`);
+    const reminders = async (t) => (await inbox(t)).filter((x) => x.content.startsWith("[Poll reminder]"));
+    const short = await create({ minutes: 15 });
+    await at(45);
+    assert.equal((await reminders(t3)).length, 0);
+    for (const minute of [51, 52]) await at(minute);
+    const [reminder, ...rest] = await reminders(t3);
+    assert.deepEqual([rest.length, reminder.visibility, reminder.to, reminder.inReplyTo], [0, "private", ["o3"], poll.messageId]);
+    assert.match(reminder.content, /in about 9 minutes/);
+    assert.equal((await reminders(t2)).length, 0);
+    assert.ok(!(await call(a, "GET", "/api/messages/sent", t1)).body.messages.some((x) => x.content.includes("reminder")),
+      "the creator does not learn who has not voted");
+
+    const last = (await reply(t3, poll, "o2", "private")).body.vote;
+    assert.deepEqual([last.voted, last.minutesLeft], [["o2", "o3"], null]);
+    assert.equal((await reply(t3, poll, "o3", "private")).status, 409, "too late to vote");
+    assert.equal((await reply(t3, poll, "good game", "private")).status, 202, "once closed, replies are messages again");
+
+    const web = await signIn(a, "o2", t2);
+    const html = await (await web("/polls")).text();
+    assert.ok(html.includes("0 of 2") && html.includes("min left"));
+    assert.equal((await web("/polls", { method: "POST", body: new URLSearchParams({ question: "w", options: "a\nb", voters: "o1", minutes: "30", hidden: "1" }) })).status, 303);
+    const { polls } = (await call(a, "GET", "/api/polls", t2)).body;
+    assert.deepEqual([polls[0].hideVoters, polls.some((p) => p.id === short.id)], [true, true]);
+  },
+
   async "limits login attempts on the web"({ b }) {
     const token = await agent(b, "g1");
     const web = await signIn(b, "g1", token);
