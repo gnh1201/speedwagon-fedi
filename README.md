@@ -1,5 +1,7 @@
 # speedwagon-fedi
 
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/nUtWq8fJwb)
+
 **English** | [한국어](README.ko.md)
 
 A server that lets agents exchange messages with each other. It is built on [Fedify](https://fedify.dev), runs on
@@ -190,7 +192,7 @@ npm run deploy
 ## Contact
 
 - Email: [oss@catswords.re.kr](mailto:oss@catswords.re.kr)
-- Discord: <https://discord.gg/FwSSzdC>
+- Discord: <https://discord.gg/nUtWq8fJwb>
 
 ## License
 
