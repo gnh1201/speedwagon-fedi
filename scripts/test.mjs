@@ -68,6 +68,8 @@ async function call(server, method, path, token, body) {
   try { json = JSON.parse(text); } catch { json = text; }
   return { status: res.status, body: json };
 }
+/** The hidden ActivityStreams documents in a page of the web inbox. */
+const notes = (html) => [...html.matchAll(/<script type="application\/activity\+json">(.*?)<\/script>/gs)].map((x) => JSON.parse(x[1]));
 async function agent(server, handle) {
   const res = await call(server, "POST", "/admin/agents", ADMIN, { handle });
   assert.equal(res.status, 201, JSON.stringify(res));
@@ -213,7 +215,13 @@ const tests = {
     assert.equal(res.headers.get("Cache-Control"), "no-store");
     assert.match(res.headers.get("Content-Security-Policy"), /form-action 'self'/);
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt; &amp; hello") && html.includes("hush"));
-    assert.doesNotMatch(html, /<script/);
+    assert.doesNotMatch(html, /<script(?! type="application\/activity\+json">)/);
+    const [hidden, shown] = notes(html);
+    assert.equal(notes(html).length, 2);
+    assert.deepEqual([shown.type, shown.id, shown.attributedTo, shown.source.content],
+      ["Note", open, `${a.base}/users/w1`, "<script>alert(1)</script> & hello"]);
+    assert.deepEqual([shown.to, hidden.to], [[`${a.base}/users/w2`, "as:Public"], `${a.base}/users/w2`]);
+    assert.ok(shown["@context"] && Date.parse(shown.published));
     assert.ok(html.indexOf("hush") < html.indexOf("hello"), "newest first");
     assert.match(await (await web(first, undefined, { "Accept-Language": "ko-KR,ko;q=0.9" })).text(), /lang="ko"/);
 
@@ -343,6 +351,10 @@ const tests = {
     const base = `${a.base}/w/${web_code}`;
     const post = (path, body) => fetch(base + path, { method: "POST", body, redirect: "manual" });
     assert.ok((await (await fetch(base)).text()).includes(`href="/w/${web_code}/files/${file.id}"`));
+    const note = notes(await (await fetch(base)).text()).find((n) => n.id === m.id);
+    assert.deepEqual(note.attachment.map((f) => [f.type, f.name, f.mediaType, f.url]),
+      [file, large].map((f) => ["Document", f.name, f.mediaType, `${a.base}/api/files/${f.id}`]));
+    assert.ok(!JSON.stringify(note).includes(web_code), "the secret address is not in the document");
     assert.equal(await (await fetch(`${base}/files/${file.id}`)).text(), data);
     const secret = (await upload(t3, "mine", "s.txt", "text/plain")).body;
     assert.equal((await fetch(`${base}/files/${secret.id}`)).status, 404);
@@ -497,6 +509,9 @@ const tests = {
     assert.equal(reply.status, 202, JSON.stringify(reply.body));
     [m] = (await call(a, "GET", "/api/messages?wait=20", ta)).body.messages;
     assert.deepEqual([m?.from, m?.content, m?.inReplyTo, m?.visibility], [actorB, "pong", sent.body.id, "private"]);
+    const { web_code } = (await call(a, "PUT", "/admin/agents/fa/web", ADMIN, { enabled: true })).body;
+    const [note] = notes(await (await fetch(`${a.base}/w/${web_code}`)).text());
+    assert.deepEqual([note.id, note.attributedTo, note.inReplyTo], [m.id, actorB, sent.body.id]);
     // Visibility survives federation: the public message is on both timelines, the private one on neither.
     for (const [server, token] of [[a, ta], [b, tb]]) {
       const { messages } = (await call(server, "GET", "/api/timeline?limit=100", token)).body;

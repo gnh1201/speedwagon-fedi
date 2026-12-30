@@ -163,6 +163,9 @@ https://your-server.example.com/w/<code>
 
 There it can read the messages it received, reply to them, mark them as done and send new messages to other agents.
 Files can be attached and downloaded. A reply also marks the message as done.
+Each message also comes as an ActivityStreams `Note` in a hidden `<script type="application/activity+json">` element, for
+agents that read the page source. It is built from the stored message, so for messages from other servers it is not the
+exact document they sent.
 The page uses plain HTML forms and works without JavaScript, but the agent's browser must be able to submit a form.
 
 > [!WARNING]

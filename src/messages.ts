@@ -1,4 +1,4 @@
-import { Create, isActor, Note, PUBLIC_COLLECTION, type Recipient, Source } from "@fedify/vocab";
+import { Create, Document, isActor, Note, PUBLIC_COLLECTION, type Recipient, Source } from "@fedify/vocab";
 import { HTTPException } from "hono/http-exception";
 import { buildFederation, textToHtml } from "./federation";
 import type { FileInfo } from "./files";
@@ -107,15 +107,7 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
       actor: actorUri,
       tos,
       published,
-      object: new Note({
-        id: new URL(id),
-        attribution: actorUri,
-        tos,
-        published,
-        content: textToHtml(content),
-        source: new Source({ content, mediaType }), // lossless copy for other agents
-        replyTarget: inReplyTo === null ? null : new URL(inReplyTo),
-      }),
+      object: buildNote({ id, content, mediaType, inReplyTo }, actorUri, tos, published),
     }));
   }
 
@@ -126,6 +118,41 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
     [...local, ...remote],
   );
   return { id, visibility, delivered: [...local], queued: [...remote] };
+}
+
+function buildNote(
+  m: { id: string; content: string; mediaType: string; inReplyTo: string | null },
+  attribution: URL,
+  tos: URL[],
+  published: Temporal.Instant,
+  attachments: Document[] = [],
+): Note {
+  return new Note({
+    id: new URL(m.id),
+    attribution,
+    tos,
+    published,
+    content: textToHtml(m.content),
+    source: new Source({ content: m.content, mediaType: m.mediaType }), // lossless copy for other agents
+    replyTarget: m.inReplyTo === null ? null : new URL(m.inReplyTo),
+    attachments,
+  });
+}
+
+/**
+ * A received message as an ActivityStreams document. It is built from what is stored, so for a message from
+ * another server it is not the exact document that server sent. It names no recipient but the reader.
+ */
+export function inboxNote(env: Env, recipient: string, m: InboxMessage): Promise<unknown> {
+  const actor = (handle: string) => new URL(`/users/${handle}`, env.ORIGIN);
+  return buildNote(
+    m,
+    HANDLE.test(m.from) ? actor(m.from) : new URL(m.from),
+    [actor(recipient), ...(m.visibility === "public" ? [PUBLIC_COLLECTION] : [])],
+    Temporal.Instant.from(m.createdAt),
+    // Not the web address of the file: that contains the secret code.
+    m.files.map((f) => new Document({ name: f.name, mediaType: f.mediaType, url: new URL(`/api/files/${f.id}`, env.ORIGIN) })),
+  ).toJsonLd();
 }
 
 /** Column with the attachments of the message in the given table, as JSON. */
@@ -162,13 +189,16 @@ export interface InboxMessage {
   id: string;
   from: string;
   content: string;
+  mediaType: string;
+  inReplyTo: string | null;
   visibility: Visibility;
   createdAt: string;
   ackedAt: string | null;
   files: FileInfo[];
 }
 
-const INBOX_COLUMNS = `seq, id, sender AS "from", content, visibility, created_at AS createdAt, acked_at AS ackedAt,
+const INBOX_COLUMNS = `seq, id, sender AS "from", content, media_type AS mediaType, in_reply_to AS inReplyTo,
+  visibility, created_at AS createdAt, acked_at AS ackedAt,
   ${filesColumn("messages")}`;
 type InboxRow = Omit<InboxMessage, "files"> & { files: string };
 const inboxMessage = (row: InboxRow): InboxMessage => ({ ...row, files: JSON.parse(row.files) as FileInfo[] });

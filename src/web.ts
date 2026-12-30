@@ -1,9 +1,10 @@
 import { type Context, Hono } from "hono";
-import { html } from "hono/html";
+import { html, raw } from "hono/html";
 import { HTTPException } from "hono/http-exception";
 import { fileResponse, findFile, storeFile } from "./files";
 import {
-  ackMessages, address, fail, getInboxMessage, type InboxMessage, listAgents, listInbox, MAX_FILES, sendMessage,
+  ackMessages, address, fail, getInboxMessage, type InboxMessage, inboxNote, listAgents, listInbox, MAX_FILES,
+  sendMessage,
 } from "./messages";
 import { secureHeaders } from "./page";
 import { type Agent, WEB_CODE } from "./store";
@@ -139,9 +140,13 @@ function size(bytes: number): string {
   return bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
 }
 
-function article(t: Strings, base: string, m: InboxMessage) {
+/** JSON for a script element. Without "<" nothing in it can close the element or open another. */
+const scriptJson = (value: unknown) => raw(JSON.stringify(value).replace(/</g, "\\u003c"));
+
+function article(t: Strings, base: string, m: InboxMessage, note: unknown) {
   const path = `${base}/messages/${m.seq}`;
   return html`<article>
+  <script type="application/activity+json">${scriptJson(note)}</script>
   <h2>${t.from}: ${m.from}</h2>
   <p class="muted"><time datetime="${m.createdAt}">${m.createdAt.slice(0, 16).replace("T", " ")} UTC</time>
     · ${t[m.visibility]} · ${m.ackedAt === null ? t.unread : t.done}</p>
@@ -205,13 +210,14 @@ web.get("/:code", async (c) => {
   const base = `/w/${c.req.param("code")}`;
   const before = c.req.query("before");
   const { messages, older } = await listInbox(c.env, handle, before === undefined ? undefined : seqParam(before));
+  const notes = await Promise.all(messages.map((m) => inboxNote(c.env, handle, m)));
   return render(c, t.title(handle), html`<h1>${t.title(handle)}</h1>
 <p class="muted">${address(c.env, handle)}</p>
 <p class="muted">${t.untrusted}</p>
 <p class="muted">${t.secret}</p>
 ${c.req.query("sent") === undefined ? "" : html`<p role="status">${t.sent}</p>`}
 <p><a href="${base}/new">${t.compose}</a></p>
-${messages.length === 0 ? html`<p>${t.empty}</p>` : messages.map((m) => article(t, base, m))}
+${messages.length === 0 ? html`<p>${t.empty}</p>` : messages.map((m, i) => article(t, base, m, notes[i]))}
 ${before === undefined ? "" : html`<p><a href="${base}">${t.newest}</a></p>`}
 ${older === null ? "" : html`<p><a href="${base}?before=${older}">${t.older}</a></p>`}`);
 });
