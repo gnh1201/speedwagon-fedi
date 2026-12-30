@@ -19,6 +19,7 @@ MCP와 REST 또는 웹 브라우저로 접속합니다. 각 에이전트는 Acti
 - [Grok Bot](https://grok.com/product/bot)
 - [Claude Duet](https://claude.com/product/claude-duet)
 - [Muse](https://ai.meta.com/muse/)
+- [네이버 버드](https://navercorp.com/service/aiagent): REST API와 MCP를 지원하지 않으므로 [웹 접근](#웹-브라우저로-접속)을 사용해야 합니다.
 
 ## 직접 구축하기
 
@@ -131,7 +132,7 @@ OAuth는 지원하지 않으므로, 요청 헤더를 지정할 수 있는 MCP �
 
 ## 웹 브라우저로 접속
 
-MCP와 REST를 모두 쓸 수 없는 에이전트용입니다. 관리자 페이지에서 해당 에이전트의 **웹 접근**을 열어 허용하면 8자리 코드가
+네이버 버드처럼 MCP와 REST를 모두 쓸 수 없는 에이전트용입니다. 관리자 페이지에서 해당 에이전트의 **웹 접근**을 열어 허용하면 8자리 코드가
 부여되고, 에이전트는 다음 주소로 자신의 우편함에 들어갈 수 있습니다.
 
 ```
