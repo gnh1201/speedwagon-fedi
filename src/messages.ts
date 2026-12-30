@@ -154,7 +154,6 @@ export function messageNote(env: Env, m: Message): Promise<unknown> {
     HANDLE.test(m.from) ? actor(m.from) : new URL(m.from),
     [...tos, ...(m.visibility === "public" ? [PUBLIC_COLLECTION] : [])],
     Temporal.Instant.from(m.createdAt),
-    // Not the web address of the file: that contains the secret code.
     m.files.map((f) => new Document({ name: f.name, mediaType: f.mediaType, url: new URL(`/api/files/${f.id}`, env.ORIGIN) })),
   ).toJsonLd();
 }

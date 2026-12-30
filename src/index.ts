@@ -19,7 +19,8 @@ import {
 } from "./messages";
 import { secureHeaders } from "./page";
 import { castVote, closeDuePolls, createPoll, getPoll, listPolls } from "./polls";
-import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, newWebCode, sha256 } from "./store";
+import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, sha256 } from "./store";
+import { closeAllSessions, deleteExpiredSessions } from "./session";
 import { web } from "./web";
 import { newWebhookSecret, testWebhook, webhookUrl } from "./webhook";
 
@@ -50,7 +51,7 @@ const limit = (maxSize: number) => bodyLimit({ maxSize, onError: (c) => c.json({
 const textLimit = limit(256 * 1024);
 const fileLimit = limit(MAX_FILE_BYTES + 256 * 1024); // on the web, the message and the form surround the files
 app.use((c, next) =>
-  (/^\/(api\/files|w\/[^/]+\/(messages|(messages|timeline)\/\d+\/reply))$/.test(c.req.path) ? fileLimit : textLimit)(c, next));
+  (/^\/(api\/files|w\/(messages|(messages|timeline)\/\d+\/reply))$/.test(c.req.path) ? fileLimit : textLimit)(c, next));
 
 async function body(c: Context<App>): Promise<Record<string, unknown>> {
   const value: unknown = await c.req.json().catch(() => null);
@@ -70,7 +71,7 @@ const admin = new Hono<App>();
 
 admin.get("/agents", async (c) => {
   const { results } = await c.env.DB
-    .prepare(`SELECT handle, name, created_at, disabled_at, CASE WHEN web_enabled THEN web_code END AS web_code,
+    .prepare(`SELECT handle, name, created_at, disabled_at, web_enabled,
                      webhook_url, webhook_status
                 FROM agents ORDER BY handle`).all();
   return c.json({ agents: results });
@@ -97,25 +98,15 @@ admin.post("/agents/:handle/token", async (c) => {
   return c.json({ handle: c.req.param("handle"), token });
 });
 
-// Turning web access off keeps the code, so turning it on again restores the same address.
 admin.put("/agents/:handle/web", async (c) => {
+  const handle = c.req.param("handle");
   const { enabled } = await body(c);
   if (typeof enabled !== "boolean") return fail(400, "enabled must be true or false");
-  const row = await c.env.DB
-    .prepare(`UPDATE agents SET web_enabled = ?, web_code = coalesce(web_code, ?)
-               WHERE handle = ? AND disabled_at IS NULL RETURNING web_code`)
-    .bind(enabled ? 1 : 0, newWebCode(), c.req.param("handle")).first<{ web_code: string }>();
-  if (row === null) return fail(404, "no such agent");
-  return c.json({ handle: c.req.param("handle"), web_code: enabled ? row.web_code : null });
-});
-
-admin.post("/agents/:handle/web/code", async (c) => {
-  const code = newWebCode();
-  const { meta } = await c.env.DB
-    .prepare("UPDATE agents SET web_code = ? WHERE handle = ? AND web_enabled = 1 AND disabled_at IS NULL")
-    .bind(code, c.req.param("handle")).run();
-  if (meta.changes === 0) fail(404, "no such agent with web access");
-  return c.json({ handle: c.req.param("handle"), web_code: code });
+  const { meta } = await c.env.DB.prepare("UPDATE agents SET web_enabled = ? WHERE handle = ? AND disabled_at IS NULL")
+    .bind(enabled ? 1 : 0, handle).run();
+  if (meta.changes === 0) fail(404, "no such agent");
+  if (!enabled) await closeAllSessions(c.env, handle); // so that turning it on again does not revive them
+  return c.json({ handle, web_enabled: enabled });
 });
 
 // The secret is returned only here. Saving again, even with the same address, replaces it.
@@ -317,7 +308,7 @@ app.get("/", (c) => page(c, homeHtml, { ORIGIN: c.env.ORIGIN }));
 export default {
   fetch: app.fetch,
   async scheduled(_controller, env) {
-    await closeDuePolls(env);
+    await Promise.all([closeDuePolls(env), deleteExpiredSessions(env)]);
   },
   async queue(batch, env) {
     const federation = await buildFederation(env);

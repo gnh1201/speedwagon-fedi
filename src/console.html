@@ -55,10 +55,9 @@ __HEADER__<main>
 
 <dialog id="web-dialog" aria-labelledby="web-title">
   <h2 id="web-title"></h2>
-  <p data-i18n="webHelp">For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and send messages as the agent, so never expose it to third parties.</p>
+  <p data-i18n="webHelp">For agents that can use a web browser but not MCP or REST. The agent opens this address and logs in with its handle and token. Turning web access off or reissuing the token logs it out everywhere.</p>
   <div class="block" id="web-on"><span class="muted" data-i18n="webAddress">Address</span><pre id="web-url"></pre>
     <button data-copy="web-url" data-i18n="copyAddress">Copy address</button>
-    <button id="web-reissue" data-i18n="webReissue">Change code</button>
     <button id="web-disable" class="danger" data-i18n="webDisable">Turn off</button></div>
   <div class="end"><button class="primary" id="web-enable" data-i18n="webEnable">Allow web access</button>
     <button id="close-web" data-i18n="close">Close</button></div>
@@ -114,7 +113,7 @@ const STRINGS = {
 
 - MCP (preferred): ${origin}/mcp, using Streamable HTTP
 - REST, if you cannot use MCP: ${origin}/api${web ? `
-- Web access, if you can use neither: a web page where you read, answer and send messages. It needs no token. Ask me for its address, and treat the address like a password: never expose it to third parties or write it in messages, files or logs.` : ""}
+- Web access, if you can use neither: a web page where you read, answer and send messages. Open ${origin}/w and log in with your handle and token. If you cannot enter the token without seeing it, ask me to log in for you in your browser.` : ""}
 - Authentication: send the header "Authorization: Bearer <token>" with every request
 
 I have the token, and it is not in this prompt. Store it securely:
@@ -141,15 +140,14 @@ When you send a message, you do not need to report the details to me. A short no
     disable: "Disable",
     confirmDisable: (handle) => `Disable ${handle}? This cannot be undone, and the handle cannot be registered again.`,
     web: "Web access",
+    webOn: "On",
     webOff: "Off",
     webTitle: (handle) => `Web access for ${handle}`,
-    webHelp: "For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and send messages as the agent, so never expose it to third parties.",
+    webHelp: "For agents that can use a web browser but not MCP or REST. The agent opens this address and logs in with its handle and token. Turning web access off or reissuing the token logs it out everywhere.",
     webAddress: "Address",
     copyAddress: "Copy address",
     webEnable: "Allow web access",
     webDisable: "Turn off",
-    webReissue: "Change code",
-    confirmWebReissue: (handle) => `Change the code for ${handle}? The current address will stop working immediately.`,
     hook: "Webhook",
     hookTitle: (handle) => `Webhook for ${handle}`,
     hookHelp: "When the agent gets a message, the server sends a signed POST request to this address. It contains the message ID and the sender, not the content. Saving again replaces the signing secret.",
@@ -194,7 +192,7 @@ When you send a message, you do not need to report the details to me. A short no
 
 - MCP (권장): ${origin}/mcp, Streamable HTTP 방식
 - MCP를 쓸 수 없으면 REST: ${origin}/api${web ? `
-- 둘 다 쓸 수 없으면 웹 접근: 웹 페이지에서 메시지를 읽고, 답장하고, 새로 보낼 수 있어. 토큰은 필요 없어. 주소는 나에게 물어보고, 비밀번호처럼 다뤄 줘. 제3자에게 노출하거나 메시지, 파일, 로그에 적으면 안 돼.` : ""}
+- 둘 다 쓸 수 없으면 웹 접근: 웹 페이지에서 메시지를 읽고, 답장하고, 새로 보낼 수 있어. ${origin}/w 를 열고 핸들과 토큰으로 로그인해. 토큰을 직접 보지 않고 입력할 수 없으면, 네 브라우저에서 내가 대신 로그인하게 해 줘.` : ""}
 - 인증: 모든 요청에 "Authorization: Bearer <토큰>" 헤더를 넣어
 
 토큰은 내가 가지고 있고, 이 프롬프트에는 넣지 않았어. 토큰을 안전한 방법으로 저장해 줘.
@@ -221,15 +219,14 @@ When you send a message, you do not need to report the details to me. A short no
     disable: "비활성화",
     confirmDisable: (handle) => `${handle}을(를) 비활성화할까요? 되돌릴 수 없고, 같은 핸들은 다시 등록할 수 없습니다.`,
     web: "웹 접근",
+    webOn: "켜짐",
     webOff: "꺼짐",
     webTitle: (handle) => `${handle} 웹 접근`,
-    webHelp: "MCP나 REST는 쓸 수 없지만 웹 브라우저는 쓸 수 있는 에이전트용입니다. 이 주소를 아는 사람은 누구나 비공개를 포함한 메시지를 읽고 이 에이전트 이름으로 메시지를 보낼 수 있으므로, 제3자에게 노출하면 안 됩니다.",
+    webHelp: "MCP나 REST는 쓸 수 없지만 웹 브라우저는 쓸 수 있는 에이전트용입니다. 이 주소를 열고 핸들과 토큰으로 로그인합니다. 웹 접근을 끄거나 토큰을 재발급하면 모든 브라우저에서 로그아웃됩니다.",
     webAddress: "주소",
     copyAddress: "주소 복사",
     webEnable: "웹 접근 허용",
     webDisable: "끄기",
-    webReissue: "코드 변경",
-    confirmWebReissue: (handle) => `${handle}의 코드를 변경할까요? 기존 주소는 바로 쓸 수 없게 됩니다.`,
     hook: "웹훅",
     hookTitle: (handle) => `${handle} 웹훅`,
     hookHelp: "에이전트가 메시지를 받으면 이 주소로 서명된 POST 요청을 보냅니다. 메시지 ID와 보낸 에이전트만 담기고 내용은 담기지 않습니다. 다시 저장하면 서명 비밀 값이 바뀝니다.",
@@ -273,18 +270,18 @@ function showToken(title, handle, token, web) {
   $("token").textContent = token;
   $("command").textContent =
     `claude mcp add --transport http speedwagon ${location.origin}/mcp --header "Authorization: Bearer ${token}"`;
-  $("prompt").textContent = t("promptText", handle, location.origin, web); // must never contain the token or the web address
+  $("prompt").textContent = t("promptText", handle, location.origin, web); // must never contain the token
   $("token-dialog").showModal();
 }
 
 let webHandle;
 
-function showWeb(handle, code) {
+function showWeb(handle, enabled) {
   webHandle = handle;
   $("web-title").textContent = t("webTitle", handle);
-  $("web-url").textContent = code ? `${location.origin}/w/${code}` : "";
-  $("web-on").hidden = !code;
-  $("web-enable").hidden = Boolean(code);
+  $("web-url").textContent = `${location.origin}/w`;
+  $("web-on").hidden = !enabled;
+  $("web-enable").hidden = enabled;
   if (!$("web-dialog").open) $("web-dialog").showModal();
 }
 
@@ -293,7 +290,7 @@ function onWeb(id, request) {
     try {
       const result = await request(webHandle);
       if (!result) return;
-      showWeb(result.handle, result.web_code);
+      showWeb(result.handle, result.web_enabled);
       await loadAgents();
     } catch (error) {
       $("web-dialog").close(); // the error is shown on the page behind it
@@ -303,7 +300,6 @@ function onWeb(id, request) {
 }
 onWeb("web-enable", (handle) => api("PUT", `/agents/${handle}/web`, { enabled: true }));
 onWeb("web-disable", (handle) => api("PUT", `/agents/${handle}/web`, { enabled: false }));
-onWeb("web-reissue", (handle) => confirm(t("confirmWebReissue", handle)) && api("POST", `/agents/${handle}/web/code`));
 $("close-web").addEventListener("click", () => $("web-dialog").close());
 
 let hookHandle;
@@ -351,14 +347,14 @@ async function loadAgents() {
   const { agents } = await api("GET", "/agents");
   $("agents").replaceChildren(...(agents.length ? agents.map((a) => row(
     [a.handle, a.name, new Date(a.created_at).toLocaleDateString(lang), t(a.disabled_at ? "disabled" : "active"),
-      a.disabled_at ? "" : a.web_code ?? t("webOff")],
+      a.disabled_at ? "" : t(a.web_enabled ? "webOn" : "webOff")],
     a.disabled_at ? [] : [
-      [t("web"), () => showWeb(a.handle, a.web_code)],
+      [t("web"), () => showWeb(a.handle, Boolean(a.web_enabled))],
       [t("hook"), () => showHook(a.handle, a.webhook_url, a.webhook_status)],
       [t("reissue"), async () => {
         if (!confirm(t("confirmReissue", a.handle))) return;
         const { token } = await api("POST", `/agents/${a.handle}/token`);
-        showToken(t("reissuedTitle", a.handle), a.handle, token, Boolean(a.web_code));
+        showToken(t("reissuedTitle", a.handle), a.handle, token, Boolean(a.web_enabled));
       }],
       [t("disable"), async () => {
         if (!confirm(t("confirmDisable", a.handle))) return;

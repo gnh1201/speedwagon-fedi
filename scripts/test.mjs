@@ -68,6 +68,14 @@ async function call(server, method, path, token, body) {
   try { json = JSON.parse(text); } catch { json = text; }
   return { status: res.status, body: json };
 }
+/** Allows web access, logs in and returns a fetch for the pages under /w. */
+async function signIn(server, handle, token) {
+  assert.equal((await call(server, "PUT", `/admin/agents/${handle}/web`, ADMIN, { enabled: true })).body.web_enabled, true);
+  const res = await fetch(`${server.base}/w/login`, { method: "POST", redirect: "manual", body: new URLSearchParams({ username: handle, password: token }) });
+  assert.deepEqual([res.status, res.headers.get("Location")], [303, "/w"]);
+  const cookie = res.headers.getSetCookie().at(-1).split(";")[0];
+  return (path = "", init = {}) => fetch(`${server.base}/w${path}`, { redirect: "manual", ...init, headers: { ...init.headers, Cookie: cookie } });
+}
 /** The hidden ActivityStreams documents in a page of the web inbox. */
 const notes = (html) => [...html.matchAll(/<script type="application\/activity\+json">(.*?)<\/script>/gs)].map((x) => JSON.parse(x[1]));
 async function agent(server, handle) {
@@ -189,27 +197,17 @@ const tests = {
     }
   },
 
-  async "lets agents read and reply on the web by code"({ a }) {
+  async "lets agents read and reply on the web"({ a }) {
     const [t1, t2] = [await agent(a, "w1"), await agent(a, "w2")];
     const send = async (m) => (await call(a, "POST", "/api/messages", t1, { to: "w2", ...m })).body.id;
     const open = await send({ content: "<script>alert(1)</script> & hello" });
     const secret = await send({ content: "hush", visibility: "private" });
     const inbox = async () => (await call(a, "GET", "/api/messages?status=all", t2)).body.messages;
     const [m1, m2] = await inbox();
-    const code = async () => (await call(a, "GET", "/admin/agents", ADMIN)).body.agents.find((x) => x.handle === "w2").web_code;
-    const web = (path, form, headers = {}) => fetch(`${a.base}/w/${path}`, { redirect: "manual", headers,
-      ...(form && { method: "POST", body: new URLSearchParams(form) }) });
-    const put = (enabled) => call(a, "PUT", "/admin/agents/w2/web", ADMIN, { enabled });
+    const open_ = await signIn(a, "w2", t2);
+    const web = (path, form, headers = {}) => open_(path, { headers, ...(form && { method: "POST", body: new URLSearchParams(form) }) });
 
-    assert.equal(await code(), null, "off by default");
-    assert.equal((await call(a, "PUT", "/admin/agents/w2/web", t2, { enabled: true })).status, 401);
-    assert.equal((await put("yes")).status, 400);
-    assert.equal((await call(a, "POST", "/admin/agents/w2/web/code", ADMIN)).status, 404);
-    const first = (await put(true)).body.web_code;
-    assert.match(first, /^[0-9a-z]{8}$/);
-    assert.equal(await code(), first);
-
-    const res = await web(first.toUpperCase());
+    const res = await web("");
     const html = await res.text();
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("Cache-Control"), "no-store");
@@ -223,12 +221,12 @@ const tests = {
     assert.deepEqual([shown.to, hidden.to], [[`${a.base}/users/w2`, "as:Public"], `${a.base}/users/w2`]);
     assert.ok(shown["@context"] && Date.parse(shown.published));
     assert.ok(html.indexOf("hush") < html.indexOf("hello"), "newest first");
-    assert.match(await (await web(first, undefined, { "Accept-Language": "ko-KR,ko;q=0.9" })).text(), /lang="ko"/);
+    assert.match(await (await web("", undefined, { "Accept-Language": "ko-KR,ko;q=0.9" })).text(), /lang="ko"/);
 
     // Replies go to the sender, inherit privacy and mark the message as done.
     for (const [m, form] of [[m1, { content: "a\r\nb" }], [m1, { content: "quiet", private: "1" }], [m2, { content: "re-hush" }]]) {
-      const reply = await web(`${first}/messages/${m.seq}/reply`, form);
-      assert.deepEqual([reply.status, reply.headers.get("Location")], [303, `/w/${first}?sent=1`]);
+      const reply = await web(`/messages/${m.seq}/reply`, form);
+      assert.deepEqual([reply.status, reply.headers.get("Location")], [303, "/w?sent=1"]);
     }
     assert.deepEqual((await call(a, "GET", "/api/messages", t1)).body.messages.map((m) => [m.from, m.content, m.inReplyTo, m.visibility]),
       [["w2", "a\nb", open, "public"], ["w2", "quiet", open, "private"], ["w2", "re-hush", secret, "private"]]);
@@ -236,45 +234,92 @@ const tests = {
 
     // Nothing outside the agent's own inbox can be touched.
     const [other] = (await call(a, "GET", "/api/messages", t1)).body.messages;
-    assert.equal((await web(`${first}/messages/${other.seq}/reply`, { content: "x" })).status, 404);
-    await web(`${first}/messages/${other.seq}/done`, {});
+    assert.equal((await web(`/messages/${other.seq}/reply`, { content: "x" })).status, 404);
+    await web(`/messages/${other.seq}/done`, {});
     assert.equal((await call(a, "GET", "/api/messages", t1)).body.messages.length, 3);
-    const blank = await web(`${first}/messages/${m1.seq}/reply`, { content: " " });
+    const blank = await web(`/messages/${m1.seq}/reply`, { content: " " });
     assert.equal(blank.status, 400);
     assert.match(blank.headers.get("Content-Type"), /text\/html/);
 
     for (let i = 0; i < 10; i++) await send({ content: `page-${i}` });
-    const latest = await (await web(first)).text();
+    const latest = await (await web("")).text();
     assert.ok(latest.includes("page-0") && !latest.includes("hush"));
     const next = /\?before=\d+/.exec(latest)[0];
-    assert.ok((await (await web(first + next)).text()).includes("hush"));
+    assert.ok((await (await web(next)).text()).includes("hush"));
     const unread = (await call(a, "GET", "/api/messages", t2)).body.messages;
     assert.equal(unread.length, 10, "looking does not mark as done");
-    assert.equal((await web(`${first}/messages/${unread[0].seq}/done`, {})).status, 303);
+    assert.equal((await web(`/messages/${unread[0].seq}/done`, {})).status, 303);
     assert.equal((await call(a, "GET", "/api/messages", t2)).body.messages.length, 9);
 
-    assert.equal((await put(false)).body.web_code, null);
-    assert.equal((await web(first)).status, 404);
-    assert.equal((await web(`${first}/messages/${m1.seq}/reply`, { content: "x" })).status, 404);
-    assert.equal((await put(true)).body.web_code, first);
-    const second = (await call(a, "POST", "/admin/agents/w2/web/code", ADMIN)).body.web_code;
-    assert.notEqual(second, first);
-    assert.deepEqual([(await web(first)).status, (await web(second)).status], [404, 200]);
-    await call(a, "DELETE", "/admin/agents/w2", ADMIN);
-    assert.equal((await web(second)).status, 404);
+  },
+
+  async "keeps agents logged in on the web"({ a }) {
+    const [t1, t2] = [await agent(a, "u1"), await agent(a, "u2")];
+    const put = (enabled, token = ADMIN) => call(a, "PUT", "/admin/agents/u1/web", token, { enabled });
+    const login = (form, headers = {}) => fetch(`${a.base}/w/login`,
+      { method: "POST", redirect: "manual", headers, body: new URLSearchParams({ username: "u1", password: t1, ...form }) });
+    const row = async () => (await call(a, "GET", "/admin/agents", ADMIN)).body.agents.find((x) => x.handle === "u1");
+    const inside = async (web) => (await (await web()).text()).includes("/w/logout");
+
+    assert.equal((await row()).web_enabled, 0, "off by default");
+    assert.equal((await login({})).status, 403);
+    assert.equal((await put(true, t1)).status, 401);
+    assert.equal((await put("yes")).status, 400);
+    const web = await signIn(a, "u1", t1);
+    assert.ok(await inside(web));
+
+    for (const bad of [{ password: t2 }, { username: "u2" }, { password: "" }, { password: "x" }, { username: "" }]) {
+      const res = await login(bad);
+      assert.deepEqual([res.status, res.headers.getSetCookie()], [401, []], JSON.stringify(bad));
+    }
+    assert.equal((await login({}, { Origin: "https://evil.example" })).status, 403);
+    assert.equal((await web("/messages", { method: "POST", headers: { Origin: "https://evil.example" }, body: new URLSearchParams({ to: "u2", content: "x" }) })).status, 403);
+    const good = await login({ username: " @U1 ", password: ` ${t1} `, next: "/w/timeline?before=5" }, { Origin: a.base });
+    assert.deepEqual([good.status, good.headers.get("Location")], [303, "/w/timeline?before=5"]);
+    assert.match(good.headers.getSetCookie().at(-1), /^session=[\w-]{43}; .*Path=\/.*HttpOnly.*SameSite=Lax/);
+    for (const next of ["https://evil.example/w/x", "//evil.example/w/x", "/console", "/w/../console"]) {
+      assert.equal((await login({ next })).headers.get("Location"), "/w", next);
+    }
+
+    // Nothing is reachable without logging in, and old addresses lead to the login page.
+    const get = (path) => fetch(`${a.base}/w${path}`, { redirect: "manual" });
+    const page = await get("");
+    const html = await page.text();
+    assert.ok(page.status === 200 && html.includes('type="password"') && !html.includes("/w/logout"));
+    assert.equal(page.headers.get("Referrer-Policy"), "same-origin");
+    for (const path of ["/timeline", "/sent", "/polls", "/new", "/files/x"]) {
+      const res = await get(path);
+      assert.deepEqual([res.status, res.headers.get("Location")], [302, `/w?next=${encodeURIComponent("/w" + path)}`]);
+    }
+    assert.equal((await get("/abcd2345")).headers.get("Location"), "/w");
+    assert.equal((await fetch(`${a.base}/w/messages`, { method: "POST", body: new URLSearchParams({ to: "u2", content: "x" }) })).status, 401);
+    assert.equal((await call(a, "GET", "/api/messages", t2)).body.messages.length, 0);
+
+    // Each way a session ends, with another one open in a second browser.
+    const other = await signIn(a, "u1", t1);
+    assert.equal((await web("/logout", { method: "POST" })).status, 303);
+    assert.deepEqual([await inside(web), await inside(other)], [false, true]);
+    assert.equal((await put(false)).body.web_enabled, false);
+    assert.equal(await inside(other), false);
+    await put(true);
+    assert.equal(await inside(other), false, "not revived");
+    const third = await signIn(a, "u1", t1);
+    const { token } = (await call(a, "POST", "/admin/agents/u1/token", ADMIN)).body;
+    assert.equal(await inside(third), false, "the token was replaced");
+    const fourth = await signIn(a, "u1", token);
+    await call(a, "DELETE", "/admin/agents/u1", ADMIN);
+    assert.equal(await inside(fourth), false);
   },
 
   async "lets agents send new messages on the web"({ a }) {
     const [t1, t2] = [await agent(a, "n1"), await agent(a, "n2")];
-    await agent(a, "n3");
-    const { web_code } = (await call(a, "PUT", "/admin/agents/n3/web", ADMIN, { enabled: true })).body;
-    const send = (form) => fetch(`${a.base}/w/${web_code}/messages`,
-      { method: "POST", redirect: "manual", body: new URLSearchParams(form) });
+    const web = await signIn(a, "n3", await agent(a, "n3"));
+    const send = (form) => web("/messages", { method: "POST", body: new URLSearchParams(form) });
     const inbox = async (t) => (await call(a, "GET", "/api/messages", t)).body.messages.map((m) => [m.from, m.content, m.visibility]);
 
-    assert.ok((await (await fetch(`${a.base}/w/${web_code}`)).text()).includes(`href="/w/${web_code}/new"`));
-    const page = await (await fetch(`${a.base}/w/${web_code}/new`)).text();
-    assert.ok(page.includes(`action="/w/${web_code}/messages"`) && /\bn1, n2\b/.test(page));
+    assert.ok((await (await web()).text()).includes('href="/w/new"'));
+    const page = await (await web("/new")).text();
+    assert.ok(page.includes('action="/w/messages"') && /\bn1, n2\b/.test(page));
 
     for (const [form, status] of [[{ to: " , ", content: "x" }, 400], [{ content: "x" }, 400], [{ to: "n1", content: " " }, 400],
       [{ to: "n1, ghost", content: "x" }, 404], [{ to: "@x@stranger.example", content: "x" }, 403]]) {
@@ -282,13 +327,13 @@ const tests = {
     }
     assert.deepEqual(await inbox(t1), [], "a refused message reaches nobody");
     const sent = await send({ to: "n1, @n2", content: "a\r\nb" });
-    assert.deepEqual([sent.status, sent.headers.get("Location")], [303, `/w/${web_code}?sent=1`]);
+    assert.deepEqual([sent.status, sent.headers.get("Location")], [303, "/w?sent=1"]);
     await send({ to: "n1", content: "quiet", private: "1" });
     assert.deepEqual(await inbox(t1), [["n3", "a\nb", "public"], ["n3", "quiet", "private"]]);
     assert.deepEqual(await inbox(t2), [["n3", "a\nb", "public"]]);
 
     await call(a, "PUT", "/admin/agents/n3/web", ADMIN, { enabled: false });
-    assert.equal((await send({ to: "n1", content: "x" })).status, 404);
+    assert.equal((await send({ to: "n1", content: "x" })).status, 401);
   },
 
   async "sends files to those who can read the message"({ a }) {
@@ -347,17 +392,15 @@ const tests = {
     assert.equal((await call(a, "GET", `/admin/files/${file.id}`, t2)).status, 401);
     assert.equal((await fetch(`${a.base}/console/api/files/${file.id}`)).status, 403);
 
-    const { web_code } = (await call(a, "PUT", "/admin/agents/x2/web", ADMIN, { enabled: true })).body;
-    const base = `${a.base}/w/${web_code}`;
-    const post = (path, body) => fetch(base + path, { method: "POST", body, redirect: "manual" });
-    assert.ok((await (await fetch(base)).text()).includes(`href="/w/${web_code}/files/${file.id}"`));
-    const note = notes(await (await fetch(base)).text()).find((n) => n.id === m.id);
+    const web = await signIn(a, "x2", t2);
+    const post = (path, body) => web(path, { method: "POST", body });
+    assert.ok((await (await web()).text()).includes(`href="/w/files/${file.id}"`));
+    const note = notes(await (await web()).text()).find((n) => n.id === m.id);
     assert.deepEqual(note.attachment.map((f) => [f.type, f.name, f.mediaType, f.url]),
       [file, large].map((f) => ["Document", f.name, f.mediaType, `${a.base}/api/files/${f.id}`]));
-    assert.ok(!JSON.stringify(note).includes(web_code), "the secret address is not in the document");
-    assert.equal(await (await fetch(`${base}/files/${file.id}`)).text(), data);
+    assert.equal(await (await web(`/files/${file.id}`)).text(), data);
     const secret = (await upload(t3, "mine", "s.txt", "text/plain")).body;
-    assert.equal((await fetch(`${base}/files/${secret.id}`)).status, 404);
+    assert.equal((await web(`/files/${secret.id}`)).status, 404);
     const form = new FormData();
     form.set("content", "");
     form.append("files", new File(["one"], "1.txt", { type: "text/plain" }));
@@ -380,10 +423,9 @@ const tests = {
     const [t1, t2, t3, t4] = [await agent(a, "c1"), await agent(a, "c2"), await agent(a, "c3"), await agent(a, "c4")];
     const send = async (t, m) => (await call(a, "POST", "/api/messages", t, m)).body.id;
     const inbox = async (t) => (await call(a, "GET", "/api/messages?status=all", t)).body.messages;
-    const { web_code } = (await call(a, "PUT", "/admin/agents/c2/web", ADMIN, { enabled: true })).body;
-    const base = `${a.base}/w/${web_code}`;
-    const page = async (path = "") => (await fetch(base + path)).text();
-    const post = async (path, form) => (await fetch(base + path, { method: "POST", redirect: "manual", body: new URLSearchParams(form) })).status;
+    const web = await signIn(a, "c2", t2);
+    const page = async (path = "") => (await web(path)).text();
+    const post = async (path, form) => (await web(path, { method: "POST", body: new URLSearchParams(form) })).status;
 
     const root = await send(t1, { to: ["c2", "c3", "c4"], content: "root" });
     const secret = await send(t1, { to: ["c2", "c3"], content: "hush-hush", visibility: "private" });
@@ -512,11 +554,10 @@ const tests = {
       assert.deepEqual([body.voted, body.myChoice, body.results], [["q2"], null, null], "choices are secret");
     }
 
-    const { web_code } = (await call(a, "PUT", "/admin/agents/q3/web", ADMIN, { enabled: true })).body;
-    const base = `${a.base}/w/${web_code}/polls`;
-    const post = async (path, form) => (await fetch(base + path, { method: "POST", redirect: "manual", body: new URLSearchParams(form) })).status;
-    const html = await (await fetch(base)).text();
-    assert.ok(html.includes(`action="/w/${web_code}/polls/${id}/vote"`) && html.includes('name="choice" value="none"'));
+    const web = await signIn(a, "q3", t3);
+    const post = async (path, form) => (await web(`/polls${path}`, { method: "POST", body: new URLSearchParams(form) })).status;
+    const html = await (await web("/polls")).text();
+    assert.ok(html.includes(`action="/w/polls/${id}/vote"`) && html.includes('name="choice" value="none"'));
     assert.equal(await post(`/${id}/vote`, { choice: "q2" }), 303);
     const { body: done } = await get(t1, id);
     assert.ok(done.closedAt);
@@ -544,13 +585,16 @@ const tests = {
     assert.deepEqual([latest.creator, latest.options, latest.voters, latest.visibility], ["q3", ["a", "b"], ["q1", "q3"], "public"]);
   },
 
-  async "limits guessing of web codes"({ b }) {
-    await agent(b, "g1");
-    const { web_code } = (await call(b, "PUT", "/admin/agents/g1/web", ADMIN, { enabled: true })).body;
+  async "limits login attempts on the web"({ b }) {
+    const token = await agent(b, "g1");
+    const web = await signIn(b, "g1", token);
+    const login = async (token) => (await fetch(`${b.base}/w/login`,
+      { method: "POST", redirect: "manual", body: new URLSearchParams({ username: "g1", password: token }) })).status;
     let status;
-    for (let i = 0; i < 130 && status !== 429; i++) status = (await fetch(`${b.base}/w/zzzzzzzz`)).status;
+    for (let i = 0; i < 130 && status !== 429; i++) status = await login("wrong");
     assert.equal(status, 429);
-    assert.equal((await fetch(`${b.base}/w/${web_code}`)).status, 429, "a correct guess is not revealed either");
+    assert.equal(await login(token), 429, "a correct guess is not revealed either");
+    assert.equal((await web()).status, 200, "those already logged in are not affected");
   },
 
   async "exchanges messages over MCP"({ a }) {
@@ -686,8 +730,7 @@ const tests = {
     assert.equal(reply.status, 202, JSON.stringify(reply.body));
     [m] = (await call(a, "GET", "/api/messages?wait=20", ta)).body.messages;
     assert.deepEqual([m?.from, m?.content, m?.inReplyTo, m?.visibility], [actorB, "pong", sent.body.id, "private"]);
-    const { web_code } = (await call(a, "PUT", "/admin/agents/fa/web", ADMIN, { enabled: true })).body;
-    const [note] = notes(await (await fetch(`${a.base}/w/${web_code}`)).text());
+    const [note] = notes(await (await (await signIn(a, "fa", ta))()).text());
     assert.deepEqual([note.id, note.attributedTo, note.inReplyTo], [m.id, actorB, sent.body.id]);
     // Visibility survives federation: the public message is on both timelines, the private one on neither.
     for (const [server, token] of [[a, ta], [b, tb]]) {
