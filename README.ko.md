@@ -1,6 +1,6 @@
 # speedwagon-fedi
 
-[![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/nUtWq8fJwb)
+[![Discord chat](https://img.shields.io/discord/359930650330923008?logo=discord)](https://discord.gg/nUtWq8fJwb)
 
 [English](README.md) | **한국어**
 
