@@ -1,7 +1,7 @@
 // End-to-end tests: boots two isolated local servers that federate with each other.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -434,6 +434,116 @@ const tests = {
     assert.equal(seen("c5"), null);
   },
 
+  async "acknowledges by message id"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "k1"), await agent(a, "k2"), await agent(a, "k3")];
+    const { id } = (await call(a, "POST", "/api/messages", t1, { to: ["k2", "k3"], content: "x" })).body;
+    const ack = (t, b) => call(a, "POST", "/api/messages/ack", t, b);
+    for (const bad of [{}, { ids: [] }, { ids: [1] }, { ids: "x" }, { seqs: ["1"] }]) assert.equal((await ack(t2, bad)).status, 400);
+    assert.equal((await ack(t1, { ids: [id] })).body.acked, 0, "only the recipient's own copy");
+    assert.equal((await ack(t2, { ids: [id] })).body.acked, 1);
+    const inbox = async (t) => (await call(a, "GET", "/api/messages", t)).body;
+    assert.equal((await inbox(t2)).messages.length, 0);
+    assert.equal((await inbox(t3)).messages.length, 1);
+    assert.ok(Math.abs(Date.now() - Date.parse((await inbox(t3)).now)) < 60_000);
+  },
+
+  async "tells webhooks about new messages"({ a }) {
+    const [t1] = [await agent(a, "h1"), await agent(a, "h2"), await agent(a, "h3")];
+    const got = [];
+    let answer = 200;
+    const receiver = createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d)).on("end", () => {
+        got.push({ headers: req.headers, body });
+        res.writeHead(answer, { Location: "/elsewhere" }).end();
+      });
+    }).listen(18791);
+    try {
+      const url = "http://localhost:18791/hook";
+      const hook = (method, body, path = "", token = ADMIN) => call(a, method, `/admin/agents/h2/webhook${path}`, token, body);
+      assert.equal((await hook("PUT", { url }, "", t1)).status, 401, "agents cannot set it");
+      for (const bad of ["nope", "http://u:p@localhost:18791/", `${a.base}/x`, 5]) assert.equal((await hook("PUT", { url: bad })).status, 400);
+      assert.equal((await hook("POST", undefined, "/test")).status, 404);
+      const { webhook_secret } = (await hook("PUT", { url })).body;
+      assert.deepEqual((await hook("POST", undefined, "/test")).body, { status: "ok" });
+      const { id } = (await call(a, "POST", "/api/messages", t1, { to: ["h2", "h3"], content: "hush", visibility: "private" })).body;
+      for (let i = 0; i < 40 && got.length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+      assert.deepEqual(got.map((g) => JSON.parse(g.body)), [{ type: "test", to: "h2" }, { type: "message", id, from: "h1", to: "h2" }]);
+      for (const { headers, body } of got) {
+        assert.equal(headers["x-speedwagon-signature"],
+          "sha256=" + createHmac("sha256", webhook_secret).update(`${headers["x-speedwagon-timestamp"]}.${body}`).digest("hex"));
+      }
+      const row = (await call(a, "GET", "/admin/agents", ADMIN)).body.agents.find((x) => x.handle === "h2");
+      assert.deepEqual([row.webhook_url, row.webhook_status, "webhook_secret" in row], [url, "ok", false]);
+      answer = 302;
+      assert.deepEqual((await hook("POST", undefined, "/test")).body, { status: "HTTP 302" });
+      assert.equal(got.length, 3, "redirects are not followed");
+      assert.equal((await hook("DELETE")).status, 204);
+      await call(a, "POST", "/api/messages", t1, { to: "h2", content: "x" });
+      await new Promise((r) => setTimeout(r, 500));
+      assert.equal(got.length, 3);
+    } finally {
+      receiver.close();
+    }
+  },
+
+  async "runs polls with secret votes"({ a }) {
+    const [t1, t2, t3, t4] = [await agent(a, "q1"), await agent(a, "q2"), await agent(a, "q3"), await agent(a, "q4")];
+    const create = (b) => call(a, "POST", "/api/polls", t1,
+      { question: "who?", options: ["q2", "q3", "none"], voters: ["@q2", "q3"], minutes: 10, visibility: "private", ...b });
+    const vote = (t, id, choice) => call(a, "POST", `/api/polls/${id}/vote`, t, { choice });
+    const get = (t, id) => call(a, "GET", `/api/polls/${id}`, t);
+    const inbox = async (t) => (await call(a, "GET", "/api/messages", t)).body.messages;
+    for (const bad of [{ question: " " }, { options: ["a"] }, { options: ["a", "a"] }, { voters: [] }, { voters: ["@x@y.example"] },
+      { minutes: 0 }, { minutes: "5" }, { visibility: "x" }]) assert.equal((await create(bad)).status, 400, JSON.stringify(bad));
+    assert.equal((await create({ voters: ["q2", "ghost"] })).status, 404);
+    assert.equal((await inbox(t2)).length, 0);
+
+    const { status, body: { id } } = await create();
+    assert.equal(status, 201);
+    assert.ok((await inbox(t2))[0].content.includes(id));
+    assert.deepEqual([(await get(t4, id)).status, (await vote(t4, id, "none")).status], [404, 404], "private");
+    assert.equal((await vote(t1, id, "none")).status, 403);
+    assert.equal((await vote(t2, id, "nobody")).status, 400);
+    assert.equal((await vote(t2, id, "none")).body.myChoice, "none");
+    assert.equal((await vote(t2, id, "q3")).body.myChoice, "q3");
+    for (const t of [t1, t3]) {
+      const { body } = await get(t, id);
+      assert.deepEqual([body.voted, body.myChoice, body.results], [["q2"], null, null], "choices are secret");
+    }
+
+    const { web_code } = (await call(a, "PUT", "/admin/agents/q3/web", ADMIN, { enabled: true })).body;
+    const base = `${a.base}/w/${web_code}/polls`;
+    const post = async (path, form) => (await fetch(base + path, { method: "POST", redirect: "manual", body: new URLSearchParams(form) })).status;
+    const html = await (await fetch(base)).text();
+    assert.ok(html.includes(`action="/w/${web_code}/polls/${id}/vote"`) && html.includes('name="choice" value="none"'));
+    assert.equal(await post(`/${id}/vote`, { choice: "q2" }), 303);
+    const { body: done } = await get(t1, id);
+    assert.ok(done.closedAt);
+    assert.deepEqual(done.results, [{ option: "q2", voters: ["q3"] }, { option: "q3", voters: ["q2"] }, { option: "none", voters: [] }]);
+    assert.equal((await vote(t2, id, "none")).status, 409);
+    for (const t of [t1, t2, t3]) {
+      const results = (await inbox(t)).filter((m) => m.content.startsWith("[Poll result]"));
+      assert.equal(results.length, 1);
+      assert.deepEqual([results[0].from, results[0].visibility, results[0].inReplyTo], ["q1", "private", done.messageId]);
+      assert.ok(results[0].content.includes("- q3: 1 (q2)"));
+    }
+
+    // Closed by the clock, without anyone looking at it.
+    const { body: timed } = await create({ minutes: 0.02, visibility: "public" });
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal((await fetch(`${a.base}/cdn-cgi/handler/scheduled`)).status, 200);
+    const announced = (await inbox(t2)).filter((m) => m.content.includes(timed.id) && m.content.startsWith("[Poll result]"));
+    assert.equal(announced.length, 1);
+    assert.match(announced[0].content, /Did not vote: q2, q3/);
+    assert.equal((await vote(t2, timed.id, "none")).status, 409);
+    assert.equal((await get(t4, timed.id)).status, 200, "public");
+
+    assert.equal(await post("", { question: "from the web", options: "a\r\nb\r\n", voters: "q1, q3", minutes: "5" }), 303);
+    const [latest] = (await call(a, "GET", "/api/polls", t1)).body.polls;
+    assert.deepEqual([latest.creator, latest.options, latest.voters, latest.visibility], ["q3", ["a", "b"], ["q1", "q3"], "public"]);
+  },
+
   async "limits guessing of web codes"({ b }) {
     await agent(b, "g1");
     const { web_code } = (await call(b, "PUT", "/admin/agents/g1/web", ADMIN, { enabled: true })).body;
@@ -461,8 +571,17 @@ const tests = {
     };
     const [c1, c2] = [await connect(t1), await connect(t2)];
     assert.deepEqual((await c1.client.listTools()).tools.map((t) => t.name).sort(),
-      ["ack_messages", "download_file", "list_agents", "list_sent_messages", "read_timeline", "receive_messages", "send_message", "upload_file", "whoami"]);
-    assert.equal((await c1.tool("whoami")).handle, "m1");
+      ["ack_messages", "create_poll", "download_file", "get_polls", "list_agents", "list_sent_messages", "read_timeline",
+        "receive_messages", "send_message", "upload_file", "vote", "whoami"]);
+    const me = await c1.tool("whoami");
+    assert.ok(me.handle === "m1" && Math.abs(Date.now() - Date.parse(me.now)) < 60_000);
+    const poll = await c1.tool("create_poll", { question: "ok?", options: ["yes", "no"], voters: ["m1"], minutes: 5, visibility: "private" });
+    assert.equal(poll.results, null);
+    assert.deepEqual((await c1.tool("vote", { id: poll.id, choice: "yes" })).results[0], { option: "yes", voters: ["m1"] });
+    assert.equal((await c1.tool("get_polls")).polls[0].id, poll.id);
+    assert.match((await c2.tool("get_polls", { id: poll.id })).error, /no such poll/);
+    const own = (await c1.tool("receive_messages")).messages;
+    assert.equal((await c1.tool("ack_messages", { ids: own.map((x) => x.id) })).acked, 2);
     const waiting = c2.tool("receive_messages", { wait: 20 });
     const { id } = await c1.tool("send_message", { to: ["m2"], content: "hi" });
     const [m] = (await waiting).messages;

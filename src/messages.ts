@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 import { buildFederation, textToHtml } from "./federation";
 import type { FileInfo } from "./files";
 import { findAgent, HANDLE, isPeer, MAX_CONTENT_BYTES, storeMessage, type Visibility } from "./store";
+import { notify } from "./webhook";
 
 export const MAX_RECIPIENTS = 20;
 export const MAX_WAIT_SECONDS = 25;
@@ -117,6 +118,7 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
     [...local],
     [...local, ...remote],
   );
+  await notify(env, { id, sender }, [...local]);
   return { id, visibility, delivered: [...local], queued: [...remote] };
 }
 
@@ -200,7 +202,8 @@ export async function listMessages(
       ORDER BY seq LIMIT ?`,
   ).bind(recipient, after, Math.min(Math.max(limit, 1), 100));
 
-  return { messages: (await poll<Row>(query, wait)).map(listed) };
+  const messages = (await poll<Row>(query, wait)).map(listed);
+  return { messages, now: new Date().toISOString() };
 }
 
 const INBOX_COLUMNS = `seq, id, sender, ${INBOX_RECIPIENTS}, content, media_type AS mediaType, in_reply_to AS inReplyTo,
@@ -353,13 +356,16 @@ async function poll<T>(query: D1PreparedStatement, wait: number): Promise<T[]> {
   }
 }
 
-export async function ackMessages(env: Env, recipient: string, seqs: unknown) {
-  if (!Array.isArray(seqs) || seqs.length === 0 || seqs.length > 100 || !seqs.every(Number.isSafeInteger)) {
-    return fail(400, "seqs must be 1-100 message seq numbers");
+/** Marks messages as handled, given by inbox seq, by id, or both. */
+export async function ackMessages(env: Env, recipient: string, { seqs = [], ids = [] }: { seqs?: unknown; ids?: unknown }) {
+  if (!Array.isArray(seqs) || !Array.isArray(ids) || !seqs.every(Number.isSafeInteger) ||
+    !ids.every((id) => typeof id === "string") || seqs.length + ids.length < 1 || seqs.length + ids.length > 100) {
+    return fail(400, "give 1-100 messages as seqs (inbox seq numbers) or ids (message ids)");
   }
   const { meta } = await env.DB.prepare(
     `UPDATE messages SET acked_at = ?
-      WHERE recipient = ? AND acked_at IS NULL AND seq IN (SELECT value FROM json_each(?))`,
-  ).bind(new Date().toISOString(), recipient, JSON.stringify(seqs)).run();
+      WHERE recipient = ? AND acked_at IS NULL
+        AND (seq IN (SELECT value FROM json_each(?)) OR id IN (SELECT value FROM json_each(?)))`,
+  ).bind(new Date().toISOString(), recipient, JSON.stringify(seqs), JSON.stringify(ids)).run();
   return { acked: meta.changes };
 }

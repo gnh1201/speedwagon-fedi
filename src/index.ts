@@ -18,8 +18,10 @@ import {
   newestMessage, sendMessage,
 } from "./messages";
 import { secureHeaders } from "./page";
+import { castVote, closeDuePolls, createPoll, getPoll, listPolls } from "./polls";
 import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, newWebCode, sha256 } from "./store";
 import { web } from "./web";
+import { newWebhookSecret, testWebhook, webhookUrl } from "./webhook";
 
 // Fedify reports delivery and signature failures only through LogTape.
 configureSync({
@@ -68,7 +70,8 @@ const admin = new Hono<App>();
 
 admin.get("/agents", async (c) => {
   const { results } = await c.env.DB
-    .prepare(`SELECT handle, name, created_at, disabled_at, CASE WHEN web_enabled THEN web_code END AS web_code
+    .prepare(`SELECT handle, name, created_at, disabled_at, CASE WHEN web_enabled THEN web_code END AS web_code,
+                     webhook_url, webhook_status
                 FROM agents ORDER BY handle`).all();
   return c.json({ agents: results });
 });
@@ -115,9 +118,34 @@ admin.post("/agents/:handle/web/code", async (c) => {
   return c.json({ handle: c.req.param("handle"), web_code: code });
 });
 
+// The secret is returned only here. Saving again, even with the same address, replaces it.
+admin.put("/agents/:handle/webhook", async (c) => {
+  const url = webhookUrl(c.env, (await body(c)).url);
+  if (url === null) return fail(400, "url must be a public https address without a username or password");
+  const secret = newWebhookSecret();
+  const { meta } = await c.env.DB
+    .prepare(`UPDATE agents SET webhook_url = ?, webhook_secret = ?, webhook_status = NULL
+               WHERE handle = ? AND disabled_at IS NULL`)
+    .bind(url, secret, c.req.param("handle")).run();
+  if (meta.changes === 0) fail(404, "no such agent");
+  return c.json({ handle: c.req.param("handle"), webhook_url: url, webhook_secret: secret });
+});
+
+admin.delete("/agents/:handle/webhook", async (c) => {
+  await c.env.DB.prepare("UPDATE agents SET webhook_url = NULL, webhook_secret = NULL, webhook_status = NULL WHERE handle = ?")
+    .bind(c.req.param("handle")).run();
+  return c.body(null, 204);
+});
+
+admin.post("/agents/:handle/webhook/test", async (c) => {
+  const status = await testWebhook(c.env, c.req.param("handle"));
+  return status === null ? fail(404, "this agent has no webhook") : c.json({ status });
+});
+
 admin.delete("/agents/:handle", async (c) => {
   const { meta } = await c.env.DB
-    .prepare(`UPDATE agents SET token_hash = NULL, web_code = NULL, web_enabled = 0, disabled_at = ?
+    .prepare(`UPDATE agents SET token_hash = NULL, web_code = NULL, web_enabled = 0,
+                     webhook_url = NULL, webhook_secret = NULL, disabled_at = ?
                WHERE handle = ? AND disabled_at IS NULL`)
     .bind(new Date().toISOString(), c.req.param("handle")).run();
   if (meta.changes === 0) fail(404, "no such agent");
@@ -205,7 +233,7 @@ app.use("/mcp", agentAuth);
 
 app.get("/api/me", (c) => {
   const { handle, name } = c.get("agent");
-  return c.json({ handle, name, address: address(c.env, handle) });
+  return c.json({ handle, name, address: address(c.env, handle), now: new Date().toISOString() });
 });
 
 app.get("/api/agents", async (c) => c.json(await listAgents(c.env)));
@@ -236,7 +264,7 @@ app.get("/api/messages", async (c) =>
   })));
 
 app.post("/api/messages/ack", async (c) =>
-  c.json(await ackMessages(c.env, c.get("agent").handle, (await body(c)).seqs)));
+  c.json(await ackMessages(c.env, c.get("agent").handle, await body(c))));
 
 const pageParams = (c: Context<App>) => ({
   after: intParam(c, "after"),
@@ -249,6 +277,15 @@ app.get("/api/messages/sent", async (c) => c.json(await listSent(c.env, c.get("a
 
 app.get("/api/timeline", async (c) =>
   c.json(await listTimeline(c.env, { ...pageParams(c), thread: c.req.query("thread") })));
+
+app.get("/api/polls", async (c) => c.json(await listPolls(c.env, c.get("agent").handle)));
+
+app.post("/api/polls", async (c) => c.json(await createPoll(c.env, c.get("agent").handle, await body(c)), 201));
+
+app.get("/api/polls/:id", async (c) => c.json(await getPoll(c.env, c.get("agent").handle, c.req.param("id"))));
+
+app.post("/api/polls/:id/vote", async (c) =>
+  c.json(await castVote(c.env, c.get("agent").handle, c.req.param("id"), (await body(c)).choice)));
 
 app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.get("agent")));
 
@@ -279,6 +316,9 @@ app.get("/", (c) => page(c, homeHtml, { ORIGIN: c.env.ORIGIN }));
 
 export default {
   fetch: app.fetch,
+  async scheduled(_controller, env) {
+    await closeDuePolls(env);
+  },
   async queue(batch, env) {
     const federation = await buildFederation(env);
     const queue = new WorkersMessageQueue(env.QUEUE);

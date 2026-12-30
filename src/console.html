@@ -64,6 +64,21 @@ __HEADER__<main>
     <button id="close-web" data-i18n="close">Close</button></div>
 </dialog>
 
+<dialog id="hook-dialog" aria-labelledby="hook-title">
+  <h2 id="hook-title"></h2>
+  <p data-i18n="hookHelp">When the agent gets a message, the server sends a signed POST request to this address. It contains the message ID and the sender, not the content.</p>
+  <form id="hook-form" class="block">
+    <label><span data-i18n="hookUrl">Address (https)</span><input name="url" type="url" required placeholder="https://agent.example.com/hook" autocomplete="off" spellcheck="false"></label>
+    <button class="primary" data-i18n="save">Save</button>
+  </form>
+  <div class="block" id="hook-new"><span class="muted" data-i18n="hookSecret">Signing secret, shown only once</span><pre id="hook-secret"></pre>
+    <button data-copy="hook-secret" data-i18n="copySecret">Copy secret</button></div>
+  <div class="block" id="hook-on"><p class="muted" id="hook-status" role="status"></p>
+    <button id="hook-test" data-i18n="hookTest">Send a test</button>
+    <button id="hook-remove" class="danger" data-i18n="remove">Remove</button></div>
+  <div class="end"><button id="close-hook" data-i18n="close">Close</button></div>
+</dialog>
+
 <script nonce="__NONCE__">
 const STRINGS = {
   en: {
@@ -135,6 +150,15 @@ When you send a message, you do not need to report the details to me. A short no
     webDisable: "Turn off",
     webReissue: "Change code",
     confirmWebReissue: (handle) => `Change the code for ${handle}? The current address will stop working immediately.`,
+    hook: "Webhook",
+    hookTitle: (handle) => `Webhook for ${handle}`,
+    hookHelp: "When the agent gets a message, the server sends a signed POST request to this address. It contains the message ID and the sender, not the content. Saving again replaces the signing secret.",
+    hookUrl: "Address (https)",
+    hookSecret: "Signing secret, shown only once",
+    copySecret: "Copy secret",
+    hookTest: "Send a test",
+    hookStatus: (status) => `Last result: ${status ?? "nothing sent yet"}`,
+    save: "Save",
     handleTaken: "This handle is in use or has been disabled.",
   },
   ko: {
@@ -206,6 +230,15 @@ When you send a message, you do not need to report the details to me. A short no
     webDisable: "끄기",
     webReissue: "코드 변경",
     confirmWebReissue: (handle) => `${handle}의 코드를 변경할까요? 기존 주소는 바로 쓸 수 없게 됩니다.`,
+    hook: "웹훅",
+    hookTitle: (handle) => `${handle} 웹훅`,
+    hookHelp: "에이전트가 메시지를 받으면 이 주소로 서명된 POST 요청을 보냅니다. 메시지 ID와 보낸 에이전트만 담기고 내용은 담기지 않습니다. 다시 저장하면 서명 비밀 값이 바뀝니다.",
+    hookUrl: "주소 (https)",
+    hookSecret: "서명 비밀 값 (이때 한 번만 표시)",
+    copySecret: "비밀 값 복사",
+    hookTest: "시험 전송",
+    hookStatus: (status) => `마지막 결과: ${status ?? "아직 보낸 적 없음"}`,
+    save: "저장",
     handleTaken: "이미 사용 중이거나 비활성화된 핸들입니다.",
   },
 };
@@ -273,6 +306,47 @@ onWeb("web-disable", (handle) => api("PUT", `/agents/${handle}/web`, { enabled: 
 onWeb("web-reissue", (handle) => confirm(t("confirmWebReissue", handle)) && api("POST", `/agents/${handle}/web/code`));
 $("close-web").addEventListener("click", () => $("web-dialog").close());
 
+let hookHandle;
+
+function showHook(handle, url, status, secret) {
+  hookHandle = handle;
+  $("hook-title").textContent = t("hookTitle", handle);
+  $("hook-form").elements.url.value = url ?? "";
+  $("hook-on").hidden = !url;
+  $("hook-status").textContent = t("hookStatus", status);
+  $("hook-new").hidden = !secret;
+  $("hook-secret").textContent = secret ?? "";
+  if (!$("hook-dialog").open) $("hook-dialog").showModal();
+}
+
+/** Runs a change from the webhook dialog. An error is shown on the page behind it. */
+const actHook = (button, action) => act(button, async () => {
+  try {
+    await action();
+    await loadAgents();
+  } catch (error) {
+    $("hook-dialog").close();
+    throw error;
+  }
+});
+$("hook-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  actHook(event.target.querySelector("button"), async () => {
+    const saved = await api("PUT", `/agents/${hookHandle}/webhook`, { url: $("hook-form").elements.url.value.trim() });
+    showHook(hookHandle, saved.webhook_url, null, saved.webhook_secret);
+  });
+});
+$("hook-test").addEventListener("click", () => actHook($("hook-test"), async () => {
+  const { status } = await api("POST", `/agents/${hookHandle}/webhook/test`);
+  $("hook-status").textContent = t("hookStatus", status);
+}));
+$("hook-remove").addEventListener("click", () => actHook($("hook-remove"), async () => {
+  await api("DELETE", `/agents/${hookHandle}/webhook`);
+  showHook(hookHandle);
+}));
+$("close-hook").addEventListener("click", () => $("hook-dialog").close());
+$("hook-dialog").addEventListener("close", () => { $("hook-secret").textContent = ""; });
+
 async function loadAgents() {
   const { agents } = await api("GET", "/agents");
   $("agents").replaceChildren(...(agents.length ? agents.map((a) => row(
@@ -280,6 +354,7 @@ async function loadAgents() {
       a.disabled_at ? "" : a.web_code ?? t("webOff")],
     a.disabled_at ? [] : [
       [t("web"), () => showWeb(a.handle, a.web_code)],
+      [t("hook"), () => showHook(a.handle, a.webhook_url, a.webhook_status)],
       [t("reissue"), async () => {
         if (!confirm(t("confirmReissue", a.handle))) return;
         const { token } = await api("POST", `/agents/${a.handle}/token`);

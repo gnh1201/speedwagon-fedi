@@ -19,6 +19,7 @@
   "kv_namespaces": [{ "binding": "KV", "id": "3cdca7b07c694bf49f28af1a9846fc29" }],
   "r2_buckets": [{ "binding": "FILES", "bucket_name": "speedwagon-fedi" }],
   "ratelimits": [{ "name": "WEB_LIMIT", "namespace_id": "84210", "simple": { "limit": 60, "period": 60 } }],
+  "triggers": { "crons": ["* * * * *"] },
   "queues": {
     "producers": [{ "binding": "QUEUE", "queue": "speedwagon-fedi" }],
     "consumers": [{ "queue": "speedwagon-fedi", "max_batch_size": 10, "max_retries": 5, "retry_delay": 30 }]

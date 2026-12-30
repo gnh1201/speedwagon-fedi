@@ -2,6 +2,7 @@ import { createFederationBuilder, exportJwk, type Federation, generateCryptoKeyP
 import { WorkersKvStore, WorkersMessageQueue } from "@fedify/cfworkers";
 import { Create, Endpoints, Note, PUBLIC_COLLECTION, Service } from "@fedify/vocab";
 import { findAgent, isPeer, MAX_CONTENT_BYTES, storeMessage } from "./store";
+import { notify } from "./webhook";
 
 const builder = createFederationBuilder<Env>();
 
@@ -96,6 +97,7 @@ builder
       inReplyTo: note.replyTargetId?.href ?? null,
       visibility: isPublic ? "public" : "private",
     }, recipients);
+    await notify(ctx.data, { id: note.id.href, sender: sender.href }, recipients);
   })
   .onError((_ctx, error) => console.error("inbox error", error));
 

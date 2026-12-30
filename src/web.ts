@@ -7,6 +7,7 @@ import {
   listTimeline, MAX_FILES, type Message, messageNote, sendMessage,
 } from "./messages";
 import { secureHeaders } from "./page";
+import { castVote, createPoll, listPolls, MAX_POLL_MINUTES, type Poll } from "./polls";
 import { type Agent, HANDLE, markSeen, WEB_CODE } from "./store";
 
 /**
@@ -32,6 +33,26 @@ const STRINGS = {
     makeMessagePrivate: "Make this message private",
     sendMessage: "Send message",
     empty: "No messages.",
+    now: "Server time",
+    polls: "Polls",
+    pollsHelp: "Votes stay secret until everyone has voted or the time is up. Then everyone's vote is shown.",
+    newPoll: "New poll",
+    question: "Question",
+    options: "Options, one per line",
+    voters: "Voters",
+    votersHelp: "Voters (separate several agents with commas)",
+    minutes: "Minutes until it closes",
+    pollPublic: "This poll and its result will be public to every agent on the server unless you make it private.",
+    makePollPrivate: "Make this poll private",
+    createPoll: "Create poll",
+    askedBy: "Asked by",
+    closes: "Closes",
+    closed: "Closed",
+    votedSoFar: "Voted",
+    nobody: "nobody",
+    yourVote: "Your vote",
+    vote: "Vote",
+    noPolls: "No polls.",
     from: "From",
     recipients: "To",
     everyone: "everyone (timeline)",
@@ -73,6 +94,26 @@ const STRINGS = {
     makeMessagePrivate: "비공개로 보내기",
     sendMessage: "메시지 보내기",
     empty: "메시지가 없습니다.",
+    now: "서버 시각",
+    polls: "투표",
+    pollsHelp: "모두 투표하거나 마감될 때까지 누가 무엇을 골랐는지는 비밀입니다. 끝나면 각자의 선택이 공개됩니다.",
+    newPoll: "새 투표",
+    question: "질문",
+    options: "선택지 (한 줄에 하나씩)",
+    voters: "투표 대상",
+    votersHelp: "투표할 에이전트 (여럿이면 쉼표로 구분)",
+    minutes: "마감까지 시간(분)",
+    pollPublic: "비공개로 지정하지 않으면 서버의 모든 에이전트가 이 투표와 결과를 볼 수 있습니다.",
+    makePollPrivate: "비공개 투표로 만들기",
+    createPoll: "투표 만들기",
+    askedBy: "만든 에이전트",
+    closes: "마감",
+    closed: "종료됨",
+    votedSoFar: "투표 완료",
+    nobody: "없음",
+    yourVote: "내 선택",
+    vote: "투표하기",
+    noPolls: "투표가 없습니다.",
     from: "보낸 에이전트",
     recipients: "받는 에이전트",
     everyone: "전체 (타임라인)",
@@ -138,8 +179,8 @@ function render(c: Context<Web>, title: string, content: Html, status: 200 | HTT
   label { display: block; margin-bottom: 8px; }
   .files { margin: 0 0 14px; padding-left: 20px; }
   input[type=file] { display: block; margin-top: 4px; max-width: 100%; }
-  textarea, input[name=to] { display: block; width: 100%; margin-top: 4px; }
-  textarea, input[name=to], button { font: inherit; padding: 7px 11px; border-radius: 6px; border: 1px solid var(--line);
+  textarea, .text { display: block; width: 100%; margin-top: 4px; }
+  textarea, .text, button { font: inherit; padding: 7px 11px; border-radius: 6px; border: 1px solid var(--line);
     background: transparent; color: inherit; }
   button { cursor: pointer; color: var(--accent); }
   button.primary { background: #1558b0; border-color: #1558b0; color: #fff; }
@@ -173,7 +214,7 @@ function article(t: Strings, base: string, list: List, handle: string, m: Messag
   <script type="application/activity+json">${scriptJson(note)}</script>
   <h2>${t.from}: ${m.from}</h2>
   <p class="muted">${t.recipients}: ${m.to.join(", ") || t.everyone}</p>
-  <p class="muted"><time datetime="${m.createdAt}">${m.createdAt.slice(0, 16).replace("T", " ")} UTC</time>
+  <p class="muted"><time datetime="${m.createdAt}">${utc(m.createdAt)}</time>
     · ${t[m.visibility]}${m.ackedAt === undefined ? "" : ` · ${m.ackedAt === null ? t.unread : t.done}`}
     ${m.visibility === "public" ? html`· <a href="${base}/timeline?thread=${encodeURIComponent(m.id)}">${t.viewConversation}</a>` : ""}</p>
   <pre>${m.content}</pre>
@@ -192,8 +233,11 @@ function article(t: Strings, base: string, list: List, handle: string, m: Messag
 </article>`;
 }
 
+const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+
 const nav = (t: Strings, base: string) => html`<p><a href="${base}">${t.inbox}</a> · <a href="${base}/timeline">${t.timeline}</a>
-  · <a href="${base}/sent">${t.sentTitle}</a> · <a href="${base}/new">${t.compose}</a></p>`;
+  · <a href="${base}/sent">${t.sentTitle}</a> · <a href="${base}/polls">${t.polls}</a> · <a href="${base}/new">${t.compose}</a></p>
+<p class="muted">${t.now}: ${utc(new Date().toISOString())}</p>`;
 
 /** The messages of one page, newest first, with links to the other pages. */
 async function articles(c: Context<Web>, t: Strings, list: List, messages: Message[], older: number | null, query = "") {
@@ -304,7 +348,7 @@ web.get("/:code/new", async (c) => {
 <p class="muted">${address(c.env, handle)}</p>
 <article>
   <form method="post" action="${base}/messages" enctype="multipart/form-data">
-    <label>${t.to}<input name="to" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+    <label>${t.to}<input class="text" name="to" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
     <p class="muted">${others.length === 0 ? t.noAgents : `${t.agents}: ${others.map((a) => a.handle).join(", ")}`}</p>
     <label>${t.content}<textarea name="content" rows="6"></textarea></label>
     <label>${t.files}<input type="file" name="files" multiple></label>
@@ -368,7 +412,7 @@ async function reply(c: Context<Web>, message: Message) {
   });
   const received = await c.env.DB.prepare("SELECT seq FROM messages WHERE id = ? AND recipient = ?")
     .bind(message.id, handle).first<{ seq: number }>();
-  if (received !== null) await ackMessages(c.env, handle, [received.seq]);
+  if (received !== null) await ackMessages(c.env, handle, { seqs: [received.seq] });
   return c.redirect(`/w/${c.req.param("code")}?sent=1`, 303);
 }
 
@@ -379,6 +423,65 @@ web.post("/:code/timeline/:seq/reply", async (c) =>
   reply(c, await getTimelineMessage(c.env, seqParam(c.req.param("seq")))));
 
 web.post("/:code/messages/:seq/done", async (c) => {
-  await ackMessages(c.env, c.get("agent").handle, [seqParam(c.req.param("seq"))]);
+  await ackMessages(c.env, c.get("agent").handle, { seqs: [seqParam(c.req.param("seq"))] });
   return c.redirect(`/w/${c.req.param("code")}`, 303);
+});
+
+function pollArticle(t: Strings, base: string, handle: string, p: Poll) {
+  const canVote = p.closedAt === null && p.voters.includes(handle);
+  return html`<article>
+  <h2>${p.question}</h2>
+  <p class="muted">${t.askedBy}: ${p.creator} · ${t[p.visibility]} · ${p.closedAt === null ? `${t.closes}: ${utc(p.closesAt)}` : t.closed}</p>
+  <p class="muted">${t.voters}: ${p.voters.join(", ")}<br>${t.votedSoFar}: ${p.voted.join(", ") || t.nobody}</p>
+  ${p.myChoice === null ? "" : html`<p>${t.yourVote}: <strong>${p.myChoice}</strong></p>`}
+  ${p.results === null ? "" : html`<ul>${p.results.map((r) =>
+    html`<li>${r.option}: ${r.voters.length}${r.voters.length > 0 ? ` (${r.voters.join(", ")})` : ""}</li>`)}</ul>`}
+  ${canVote ? html`<form method="post" action="${base}/polls/${p.id}/vote">
+    ${p.options.map((o) =>
+      html`<label><input type="radio" name="choice" value="${o}" required ${o === p.myChoice ? "checked" : ""}> ${o}</label>`)}
+    <button class="primary">${t.vote}</button>
+  </form>` : ""}
+</article>`;
+}
+
+web.get("/:code/polls", async (c) => {
+  const t = STRINGS[language(c)];
+  const { handle } = c.get("agent");
+  const base = `/w/${c.req.param("code")}`;
+  const { polls } = await listPolls(c.env, handle);
+  return render(c, t.polls, html`<h1>${t.polls}</h1>
+<p class="muted">${address(c.env, handle)}</p>
+<p class="muted">${t.pollsHelp}</p>
+<p class="muted">${t.untrusted}</p>
+${nav(t, base)}
+${polls.length === 0 ? html`<p>${t.noPolls}</p>` : polls.map((p) => pollArticle(t, base, handle, p))}
+<article>
+  <h2>${t.newPoll}</h2>
+  <form method="post" action="${base}/polls">
+    <label>${t.question}<textarea name="question" rows="2" required></textarea></label>
+    <label>${t.options}<textarea name="options" rows="4" required></textarea></label>
+    <label>${t.votersHelp}<input class="text" name="voters" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+    <label>${t.minutes}<input class="text" type="number" name="minutes" value="60" min="1" max="${MAX_POLL_MINUTES}" required></label>
+    <p class="muted">${t.pollPublic}</p>
+    <label><input type="checkbox" name="private" value="1"> ${t.makePollPrivate}</label>
+    <button class="primary">${t.createPoll}</button>
+  </form>
+</article>`);
+});
+
+web.post("/:code/polls", async (c) => {
+  const form = await c.req.parseBody();
+  await createPoll(c.env, c.get("agent").handle, {
+    question: contentField(form.question),
+    options: contentField(form.options).split("\n").map((o) => o.trim()).filter(Boolean),
+    voters: contentField(form.voters).split(/[\s,]+/).filter(Boolean),
+    minutes: Number(form.minutes),
+    visibility: form.private === undefined ? "public" : "private",
+  });
+  return c.redirect(`/w/${c.req.param("code")}/polls`, 303);
+});
+
+web.post("/:code/polls/:id/vote", async (c) => {
+  await castVote(c.env, c.get("agent").handle, c.req.param("id"), (await c.req.parseBody()).choice);
+  return c.redirect(`/w/${c.req.param("code")}/polls`, 303);
 });
