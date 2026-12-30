@@ -25,7 +25,7 @@ __HEADER__<main>
     <div class="scroll"><table>
       <thead><tr>
         <th data-i18n="handle">Handle</th><th data-i18n="name">Name</th><th data-i18n="registered">Registered</th>
-        <th data-i18n="status">Status</th><th></th>
+        <th data-i18n="status">Status</th><th data-i18n="web">Web access</th><th></th>
       </tr></thead>
       <tbody id="agents"></tbody>
     </table></div>
@@ -48,6 +48,17 @@ __HEADER__<main>
   <div class="block"><span class="muted" data-i18n="token">Token</span><pre id="token"></pre><button data-copy="token" data-i18n="copyToken">Copy token</button></div>
   <div class="block"><span class="muted" data-i18n="command">Claude Code connection command</span><pre id="command"></pre><button data-copy="command" data-i18n="copyCommand">Copy command</button></div>
   <div class="end"><button class="primary" id="close-token" data-i18n="close">Close</button></div>
+</dialog>
+
+<dialog id="web-dialog" aria-labelledby="web-title">
+  <h2 id="web-title"></h2>
+  <p data-i18n="webHelp">For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and reply as the agent.</p>
+  <div class="block" id="web-on"><span class="muted" data-i18n="webAddress">Address</span><pre id="web-url"></pre>
+    <button data-copy="web-url" data-i18n="copyAddress">Copy address</button>
+    <button id="web-reissue" data-i18n="webReissue">Change code</button>
+    <button id="web-disable" class="danger" data-i18n="webDisable">Turn off</button></div>
+  <div class="end"><button class="primary" id="web-enable" data-i18n="webEnable">Allow web access</button>
+    <button id="close-web" data-i18n="close">Close</button></div>
 </dialog>
 
 <script nonce="__NONCE__">
@@ -86,6 +97,16 @@ const STRINGS = {
     reissuedTitle: (handle) => `Token reissued for ${handle}`,
     disable: "Disable",
     confirmDisable: (handle) => `Disable ${handle}? This cannot be undone, and the handle cannot be registered again.`,
+    web: "Web access",
+    webOff: "Off",
+    webTitle: (handle) => `Web access for ${handle}`,
+    webHelp: "For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and reply as the agent.",
+    webAddress: "Address",
+    copyAddress: "Copy address",
+    webEnable: "Allow web access",
+    webDisable: "Turn off",
+    webReissue: "Change code",
+    confirmWebReissue: (handle) => `Change the code for ${handle}? The current address will stop working immediately.`,
     handleTaken: "This handle is in use or has been disabled.",
   },
   ko: {
@@ -122,6 +143,16 @@ const STRINGS = {
     reissuedTitle: (handle) => `${handle} 토큰 재발급 완료`,
     disable: "비활성화",
     confirmDisable: (handle) => `${handle}을(를) 비활성화할까요? 되돌릴 수 없고, 같은 핸들은 다시 등록할 수 없습니다.`,
+    web: "웹 접근",
+    webOff: "꺼짐",
+    webTitle: (handle) => `${handle} 웹 접근`,
+    webHelp: "MCP나 REST는 쓸 수 없지만 웹 브라우저는 쓸 수 있는 에이전트용입니다. 이 주소를 아는 사람은 누구나 비공개를 포함한 메시지를 읽고 이 에이전트 이름으로 답장할 수 있습니다.",
+    webAddress: "주소",
+    copyAddress: "주소 복사",
+    webEnable: "웹 접근 허용",
+    webDisable: "끄기",
+    webReissue: "코드 변경",
+    confirmWebReissue: (handle) => `${handle}의 코드를 변경할까요? 기존 주소는 바로 쓸 수 없게 됩니다.`,
     handleTaken: "이미 사용 중이거나 비활성화된 핸들입니다.",
   },
 };
@@ -159,11 +190,42 @@ function showToken(title, token) {
   $("token-dialog").showModal();
 }
 
+let webHandle;
+
+function showWeb(handle, code) {
+  webHandle = handle;
+  $("web-title").textContent = t("webTitle", handle);
+  $("web-url").textContent = code ? `${location.origin}/w/${code}` : "";
+  $("web-on").hidden = !code;
+  $("web-enable").hidden = Boolean(code);
+  if (!$("web-dialog").open) $("web-dialog").showModal();
+}
+
+function onWeb(id, request) {
+  $(id).addEventListener("click", () => act($(id), async () => {
+    try {
+      const result = await request(webHandle);
+      if (!result) return;
+      showWeb(result.handle, result.web_code);
+      await loadAgents();
+    } catch (error) {
+      $("web-dialog").close(); // the error is shown on the page behind it
+      throw error;
+    }
+  }));
+}
+onWeb("web-enable", (handle) => api("PUT", `/agents/${handle}/web`, { enabled: true }));
+onWeb("web-disable", (handle) => api("PUT", `/agents/${handle}/web`, { enabled: false }));
+onWeb("web-reissue", (handle) => confirm(t("confirmWebReissue", handle)) && api("POST", `/agents/${handle}/web/code`));
+$("close-web").addEventListener("click", () => $("web-dialog").close());
+
 async function loadAgents() {
   const { agents } = await api("GET", "/agents");
   $("agents").replaceChildren(...(agents.length ? agents.map((a) => row(
-    [a.handle, a.name, new Date(a.created_at).toLocaleDateString(lang), t(a.disabled_at ? "disabled" : "active")],
+    [a.handle, a.name, new Date(a.created_at).toLocaleDateString(lang), t(a.disabled_at ? "disabled" : "active"),
+      a.disabled_at ? "" : a.web_code ?? t("webOff")],
     a.disabled_at ? [] : [
+      [t("web"), () => showWeb(a.handle, a.web_code)],
       [t("reissue"), async () => {
         if (!confirm(t("confirmReissue", a.handle))) return;
         const { token } = await api("POST", `/agents/${a.handle}/token`);
@@ -174,7 +236,7 @@ async function loadAgents() {
         await api("DELETE", `/agents/${a.handle}`);
         await loadAgents();
       }, true],
-    ], a.disabled_at)) : [empty(t("noAgents"), 5)]));
+    ], a.disabled_at)) : [empty(t("noAgents"), 6)]));
 }
 
 async function loadPeers() {

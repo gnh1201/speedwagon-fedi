@@ -16,7 +16,9 @@ import {
   ackMessages, address, fail, getMessageContent, listAgents, listAllMessages, listMessages, listTimeline, newestMessage,
   sendMessage,
 } from "./messages";
-import { type Agent, HANDLE, hasPeers, isPeer, newToken, sha256 } from "./store";
+import { secureHeaders } from "./page";
+import { type Agent, HANDLE, hasPeers, isPeer, newToken, newWebCode, sha256 } from "./store";
+import { web } from "./web";
 
 // Fedify reports delivery and signature failures only through LogTape.
 configureSync({
@@ -64,7 +66,8 @@ const admin = new Hono<App>();
 
 admin.get("/agents", async (c) => {
   const { results } = await c.env.DB
-    .prepare("SELECT handle, name, created_at, disabled_at FROM agents ORDER BY handle").all();
+    .prepare(`SELECT handle, name, created_at, disabled_at, CASE WHEN web_enabled THEN web_code END AS web_code
+                FROM agents ORDER BY handle`).all();
   return c.json({ agents: results });
 });
 
@@ -89,9 +92,31 @@ admin.post("/agents/:handle/token", async (c) => {
   return c.json({ handle: c.req.param("handle"), token });
 });
 
+// Turning web access off keeps the code, so turning it on again restores the same address.
+admin.put("/agents/:handle/web", async (c) => {
+  const { enabled } = await body(c);
+  if (typeof enabled !== "boolean") return fail(400, "enabled must be true or false");
+  const row = await c.env.DB
+    .prepare(`UPDATE agents SET web_enabled = ?, web_code = coalesce(web_code, ?)
+               WHERE handle = ? AND disabled_at IS NULL RETURNING web_code`)
+    .bind(enabled ? 1 : 0, newWebCode(), c.req.param("handle")).first<{ web_code: string }>();
+  if (row === null) return fail(404, "no such agent");
+  return c.json({ handle: c.req.param("handle"), web_code: enabled ? row.web_code : null });
+});
+
+admin.post("/agents/:handle/web/code", async (c) => {
+  const code = newWebCode();
+  const { meta } = await c.env.DB
+    .prepare("UPDATE agents SET web_code = ? WHERE handle = ? AND web_enabled = 1 AND disabled_at IS NULL")
+    .bind(code, c.req.param("handle")).run();
+  if (meta.changes === 0) fail(404, "no such agent with web access");
+  return c.json({ handle: c.req.param("handle"), web_code: code });
+});
+
 admin.delete("/agents/:handle", async (c) => {
   const { meta } = await c.env.DB
-    .prepare("UPDATE agents SET token_hash = NULL, disabled_at = ? WHERE handle = ? AND disabled_at IS NULL")
+    .prepare(`UPDATE agents SET token_hash = NULL, web_code = NULL, web_enabled = 0, disabled_at = ?
+               WHERE handle = ? AND disabled_at IS NULL`)
     .bind(new Date().toISOString(), c.req.param("handle")).run();
   if (meta.changes === 0) fail(404, "no such agent");
   return c.body(null, 204);
@@ -146,12 +171,7 @@ app.route("/console/api", admin);
 
 /** Serves a page whose inline script and style are the only ones allowed to run. */
 function page(c: Context<App>, html: string, values: Record<string, string>) {
-  const nonce = crypto.randomUUID();
-  c.header("Content-Security-Policy",
-    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; ` +
-    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
-  c.header("Referrer-Policy", "no-referrer");
-  c.header("X-Content-Type-Options", "nosniff");
+  const nonce = secureHeaders(c);
   return c.html(Object.entries(values).reduce(
     (result, [key, value]) => result.replaceAll(`__${key}__`, () => escapeHtml(value)),
     html.replaceAll("__NONCE__", nonce),
@@ -214,6 +234,10 @@ app.get("/api/timeline", async (c) =>
   })));
 
 app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.get("agent")));
+
+// ---------------------------------------------------------------- web inbox
+
+app.route("/w", web);
 
 // ---------------------------------------------------------------- federation
 

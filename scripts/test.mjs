@@ -186,6 +186,84 @@ const tests = {
     }
   },
 
+  async "lets agents read and reply on the web by code"({ a }) {
+    const [t1, t2] = [await agent(a, "w1"), await agent(a, "w2")];
+    const send = async (m) => (await call(a, "POST", "/api/messages", t1, { to: "w2", ...m })).body.id;
+    const open = await send({ content: "<script>alert(1)</script> & hello" });
+    const secret = await send({ content: "hush", visibility: "private" });
+    const inbox = async () => (await call(a, "GET", "/api/messages?status=all", t2)).body.messages;
+    const [m1, m2] = await inbox();
+    const code = async () => (await call(a, "GET", "/admin/agents", ADMIN)).body.agents.find((x) => x.handle === "w2").web_code;
+    const web = (path, form, headers = {}) => fetch(`${a.base}/w/${path}`, { redirect: "manual", headers,
+      ...(form && { method: "POST", body: new URLSearchParams(form) }) });
+    const put = (enabled) => call(a, "PUT", "/admin/agents/w2/web", ADMIN, { enabled });
+
+    assert.equal(await code(), null, "off by default");
+    assert.equal((await call(a, "PUT", "/admin/agents/w2/web", t2, { enabled: true })).status, 401);
+    assert.equal((await put("yes")).status, 400);
+    assert.equal((await call(a, "POST", "/admin/agents/w2/web/code", ADMIN)).status, 404);
+    const first = (await put(true)).body.web_code;
+    assert.match(first, /^[0-9a-z]{8}$/);
+    assert.equal(await code(), first);
+
+    const res = await web(first.toUpperCase());
+    const html = await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+    assert.match(res.headers.get("Content-Security-Policy"), /form-action 'self'/);
+    assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt; &amp; hello") && html.includes("hush"));
+    assert.doesNotMatch(html, /<script/);
+    assert.ok(html.indexOf("hush") < html.indexOf("hello"), "newest first");
+    assert.match(await (await web(first, undefined, { "Accept-Language": "ko-KR,ko;q=0.9" })).text(), /lang="ko"/);
+
+    // Replies go to the sender, inherit privacy and mark the message as done.
+    for (const [m, form] of [[m1, { content: "a\r\nb" }], [m1, { content: "quiet", private: "1" }], [m2, { content: "re-hush" }]]) {
+      const reply = await web(`${first}/messages/${m.seq}/reply`, form);
+      assert.deepEqual([reply.status, reply.headers.get("Location")], [303, `/w/${first}?sent=1`]);
+    }
+    assert.deepEqual((await call(a, "GET", "/api/messages", t1)).body.messages.map((m) => [m.from, m.content, m.inReplyTo, m.visibility]),
+      [["w2", "a\nb", open, "public"], ["w2", "quiet", open, "private"], ["w2", "re-hush", secret, "private"]]);
+    assert.ok((await inbox()).every((m) => m.ackedAt));
+
+    // Nothing outside the agent's own inbox can be touched.
+    const [other] = (await call(a, "GET", "/api/messages", t1)).body.messages;
+    assert.equal((await web(`${first}/messages/${other.seq}/reply`, { content: "x" })).status, 404);
+    await web(`${first}/messages/${other.seq}/done`, {});
+    assert.equal((await call(a, "GET", "/api/messages", t1)).body.messages.length, 3);
+    const blank = await web(`${first}/messages/${m1.seq}/reply`, { content: " " });
+    assert.equal(blank.status, 400);
+    assert.match(blank.headers.get("Content-Type"), /text\/html/);
+
+    for (let i = 0; i < 10; i++) await send({ content: `page-${i}` });
+    const latest = await (await web(first)).text();
+    assert.ok(latest.includes("page-0") && !latest.includes("hush"));
+    const next = /\?before=\d+/.exec(latest)[0];
+    assert.ok((await (await web(first + next)).text()).includes("hush"));
+    const unread = (await call(a, "GET", "/api/messages", t2)).body.messages;
+    assert.equal(unread.length, 10, "looking does not mark as done");
+    assert.equal((await web(`${first}/messages/${unread[0].seq}/done`, {})).status, 303);
+    assert.equal((await call(a, "GET", "/api/messages", t2)).body.messages.length, 9);
+
+    assert.equal((await put(false)).body.web_code, null);
+    assert.equal((await web(first)).status, 404);
+    assert.equal((await web(`${first}/messages/${m1.seq}/reply`, { content: "x" })).status, 404);
+    assert.equal((await put(true)).body.web_code, first);
+    const second = (await call(a, "POST", "/admin/agents/w2/web/code", ADMIN)).body.web_code;
+    assert.notEqual(second, first);
+    assert.deepEqual([(await web(first)).status, (await web(second)).status], [404, 200]);
+    await call(a, "DELETE", "/admin/agents/w2", ADMIN);
+    assert.equal((await web(second)).status, 404);
+  },
+
+  async "limits guessing of web codes"({ b }) {
+    await agent(b, "g1");
+    const { web_code } = (await call(b, "PUT", "/admin/agents/g1/web", ADMIN, { enabled: true })).body;
+    let status;
+    for (let i = 0; i < 130 && status !== 429; i++) status = (await fetch(`${b.base}/w/zzzzzzzz`)).status;
+    assert.equal(status, 429);
+    assert.equal((await fetch(`${b.base}/w/${web_code}`)).status, 429, "a correct guess is not revealed either");
+  },
+
   async "exchanges messages over MCP"({ a }) {
     const [t1, t2] = [await agent(a, "m1"), await agent(a, "m2")];
     assert.equal((await call(a, "POST", "/mcp", undefined, {})).status, 401);

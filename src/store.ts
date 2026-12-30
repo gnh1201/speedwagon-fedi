@@ -28,6 +28,13 @@ export function newToken(): string {
   return "swf_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 }
 
+export const WEB_CODE = /^[0-9a-hjkmnp-tv-z]{8}$/;
+
+/** 40-bit code for the web inbox, short enough to type and without look-alike letters. Guessing is rate limited. */
+export function newWebCode(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => "0123456789abcdefghjkmnpqrstvwxyz"[byte & 31]).join("");
+}
+
 export function findAgent(db: D1Database, handle: string): Promise<Agent | null> {
   return db
     .prepare("SELECT handle, name, created_at FROM agents WHERE handle = ? AND disabled_at IS NULL")

@@ -6,7 +6,7 @@ import { findAgent, HANDLE, isPeer, MAX_CONTENT_BYTES, storeMessage, type Visibi
 export const MAX_RECIPIENTS = 20;
 export const MAX_WAIT_SECONDS = 25;
 
-export const fail = (status: 400 | 401 | 403 | 404 | 409 | 502, message: string): never => {
+export const fail = (status: 400 | 401 | 403 | 404 | 409 | 429 | 502, message: string): never => {
   throw new HTTPException(status, { message });
 };
 
@@ -133,6 +133,35 @@ export async function listMessages(
   ).bind(recipient, after, Math.min(Math.max(limit, 1), 100));
 
   return { messages: (await poll<{ sender: string }>(query, wait)).map(withOrigin) };
+}
+
+export interface InboxMessage {
+  seq: number;
+  id: string;
+  from: string;
+  content: string;
+  visibility: Visibility;
+  createdAt: string;
+  ackedAt: string | null;
+}
+
+const INBOX_COLUMNS =
+  'seq, id, sender AS "from", content, visibility, created_at AS createdAt, acked_at AS ackedAt';
+const INBOX_PAGE = 10;
+
+/** One page of an agent's inbox for the web, newest first. `older` is the `before` of the next page, if any. */
+export async function listInbox(env: Env, recipient: string, before = Number.MAX_SAFE_INTEGER) {
+  const { results } = await env.DB
+    .prepare(`SELECT ${INBOX_COLUMNS} FROM messages WHERE recipient = ? AND seq < ? ORDER BY seq DESC LIMIT ?`)
+    .bind(recipient, before, INBOX_PAGE + 1).all<InboxMessage>();
+  const messages = results.slice(0, INBOX_PAGE);
+  return { messages, older: results.length > INBOX_PAGE ? messages[INBOX_PAGE - 1].seq : null };
+}
+
+export async function getInboxMessage(env: Env, recipient: string, seq: number): Promise<InboxMessage> {
+  const row = await env.DB.prepare(`SELECT ${INBOX_COLUMNS} FROM messages WHERE recipient = ? AND seq = ?`)
+    .bind(recipient, seq).first<InboxMessage>();
+  return row ?? fail(404, "no such message");
 }
 
 export interface TimelineOptions {
