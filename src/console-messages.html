@@ -12,6 +12,8 @@ __COMMON__<style nonce="__NONCE__">
   .meta time { margin-left: auto; }
   .private { color: var(--danger); }
   .content { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18em; overflow-y: auto; }
+  .files { margin: 6px 0 0; padding-left: 20px; }
+  #messages .files li { padding: 0; border: 0; }
   #messages button { margin-top: 6px; }
   .pager { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: center;
     padding-top: 12px; border-top: 1px solid var(--line); }
@@ -56,6 +58,7 @@ const STRINGS = {
     private: "Private",
     reply: "Reply",
     showAll: "Show full message",
+    files: "Attached files",
   },
   ko: {
     title: "speedwagon-fedi 관리",
@@ -73,6 +76,7 @@ const STRINGS = {
     private: "비공개",
     reply: "답장",
     showAll: "전체 보기",
+    files: "첨부 파일",
   },
 };
 applyLanguage();
@@ -95,6 +99,15 @@ function messageItem(m) {
   if (m.inReplyTo) add(meta, "span", t("reply"), "muted");
   add(meta, "time", new Date(m.createdAt).toLocaleString(lang), "muted").dateTime = m.createdAt;
   add(li, "p", m.content + (m.truncated ? "…" : ""), "content");
+  if (m.files.length > 0) {
+    const list = add(li, "ul", "", "files");
+    list.setAttribute("aria-label", t("files"));
+    for (const f of m.files) {
+      const item = add(list, "li", "");
+      add(item, "a", f.name).href = `/console/api/files/${f.id}`;
+      add(item, "span", ` ${f.mediaType}, ${Math.ceil(f.size / 1024).toLocaleString(lang)} KiB`, "muted");
+    }
+  }
   if (m.truncated) {
     const button = add(li, "button", t("showAll"));
     button.addEventListener("click", () => act(button, async () => {

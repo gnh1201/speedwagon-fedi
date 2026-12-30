@@ -10,6 +10,7 @@ import consoleHeader from "./console-header.html";
 import messagesHtml from "./console-messages.html";
 import consoleHtml from "./console.html";
 import { buildFederation, escapeHtml } from "./federation";
+import { fileResponse, findAnyFile, findFile, MAX_FILE_BYTES, storeFile } from "./files";
 import homeHtml from "./home.html";
 import { handleMcp } from "./mcp";
 import {
@@ -43,10 +44,11 @@ app.onError((err, c) => {
 });
 app.notFound((c) => c.json({ error: "not found" }, 404));
 
-app.use(bodyLimit({
-  maxSize: 256 * 1024,
-  onError: (c) => c.json({ error: "body too large" }, 413),
-}));
+const limit = (maxSize: number) => bodyLimit({ maxSize, onError: (c) => c.json({ error: "body too large" }, 413) });
+const textLimit = limit(256 * 1024);
+const fileLimit = limit(MAX_FILE_BYTES + 256 * 1024); // on the web, the message and the form surround the files
+app.use((c, next) =>
+  (/^\/(api\/files|w\/[^/]+\/messages(\/\d+\/reply)?)$/.test(c.req.path) ? fileLimit : textLimit)(c, next));
 
 async function body(c: Context<App>): Promise<Record<string, unknown>> {
   const value: unknown = await c.req.json().catch(() => null);
@@ -146,6 +148,8 @@ admin.get("/messages/newest", async (c) => c.json(await newestMessage(c.env)));
 
 admin.get("/messages/content", async (c) => c.json(await getMessageContent(c.env, c.req.query("id") ?? "")));
 
+admin.get("/files/:id", async (c) => fileResponse(c.env, await findAnyFile(c.env, c.req.param("id"))));
+
 app.use("/admin/*", async (c, next) => {
   const token = bearer(c);
   const expected = c.env.ADMIN_TOKEN;
@@ -206,6 +210,14 @@ app.get("/api/me", (c) => {
 app.get("/api/agents", async (c) => c.json(await listAgents(c.env)));
 
 app.post("/api/messages", async (c) => c.json(await sendMessage(c.env, c.get("agent").handle, await body(c)), 202));
+
+// The body is the file itself.
+app.post("/api/files", async (c) =>
+  c.json(await storeFile(c.env, c.get("agent").handle, await c.req.arrayBuffer(),
+    c.req.query("name") ?? "file", c.req.header("Content-Type") ?? ""), 201));
+
+app.get("/api/files/:id", async (c) =>
+  fileResponse(c.env, await findFile(c.env, c.get("agent").handle, c.req.param("id"))));
 
 function intParam(c: Context<App>, name: string): number | undefined {
   const raw = c.req.query(name);

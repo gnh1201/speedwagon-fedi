@@ -1,10 +1,12 @@
 import { Create, isActor, Note, PUBLIC_COLLECTION, type Recipient, Source } from "@fedify/vocab";
 import { HTTPException } from "hono/http-exception";
 import { buildFederation, textToHtml } from "./federation";
+import type { FileInfo } from "./files";
 import { findAgent, HANDLE, isPeer, MAX_CONTENT_BYTES, storeMessage, type Visibility } from "./store";
 
 export const MAX_RECIPIENTS = 20;
 export const MAX_WAIT_SECONDS = 25;
+export const MAX_FILES = 10;
 
 export const fail = (status: 400 | 401 | 403 | 404 | 409 | 429 | 502, message: string): never => {
   throw new HTTPException(status, { message });
@@ -34,7 +36,13 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
   if (to.length > MAX_RECIPIENTS || !to.every((t) => typeof t === "string" && t !== "")) {
     return fail(400, `to must be at most ${MAX_RECIPIENTS} recipients`);
   }
-  if (typeof content !== "string" || content === "") return fail(400, "content must be a non-empty string");
+  const files = [...new Set(Array.isArray(input.files) ? input.files : [input.files ?? []].flat())];
+  if (files.length > MAX_FILES || !files.every((id) => typeof id === "string")) {
+    return fail(400, `files must be at most ${MAX_FILES} file ids`);
+  }
+  if (typeof content !== "string" || (content === "" && files.length === 0)) {
+    return fail(400, "content must be a non-empty string unless files are attached");
+  }
   if (Buffer.byteLength(content) > MAX_CONTENT_BYTES) return fail(400, "content exceeds 64 KiB");
   if (typeof mediaType !== "string" || !/^[\w.+-]+\/[\w.+-]+$/.test(mediaType)) return fail(400, "invalid mediaType");
   if (inReplyTo !== null && (typeof inReplyTo !== "string" || !URL.canParse(inReplyTo))) {
@@ -63,6 +71,14 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
   for (const target of remote) {
     const host = target.startsWith("@") ? target.split("@")[2] : new URL(target).host;
     if (!(await isPeer(env.DB, host.toLowerCase()))) fail(403, `server is not an allowed peer: ${host}`);
+  }
+
+  if (files.length > 0) {
+    if (remote.size > 0) fail(400, "files can only be sent to agents on this server");
+    const owned = await env.DB
+      .prepare("SELECT count(*) AS n FROM files WHERE owner = ? AND id IN (SELECT value FROM json_each(?))")
+      .bind(sender, JSON.stringify(files)).first<{ n: number }>();
+    if (owned!.n !== files.length) fail(404, "no such file among your uploads");
   }
 
   const id = `${env.ORIGIN}/messages/${crypto.randomUUID()}`;
@@ -105,12 +121,18 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
 
   await storeMessage(
     env.DB,
-    { id, sender, content, mediaType, inReplyTo, visibility },
+    { id, sender, content, mediaType, inReplyTo, visibility, files: files as string[] },
     [...local],
     [...local, ...remote],
   );
   return { id, visibility, delivered: [...local], queued: [...remote] };
 }
+
+/** Column with the attachments of the message in the given table, as JSON. */
+const filesColumn = (table: "messages" | "timeline") =>
+  `(SELECT json_group_array(json_object('id', f.id, 'name', f.name, 'mediaType', f.media_type, 'size', f.size,
+            'sha256', f.sha256) ORDER BY a.position)
+      FROM message_files a JOIN files f ON f.id = a.file_id WHERE a.message_id = ${table}.id) AS files`;
 
 export interface ListOptions {
   after?: number;
@@ -126,13 +148,13 @@ export async function listMessages(
 ) {
   const query = env.DB.prepare(
     `SELECT seq, id, sender, content, media_type AS mediaType, in_reply_to AS inReplyTo,
-            visibility, created_at AS createdAt, acked_at AS ackedAt
+            visibility, created_at AS createdAt, acked_at AS ackedAt, ${filesColumn("messages")}
        FROM messages
       WHERE recipient = ? AND seq > ? ${includeAcked ? "" : "AND acked_at IS NULL"}
       ORDER BY seq LIMIT ?`,
   ).bind(recipient, after, Math.min(Math.max(limit, 1), 100));
 
-  return { messages: (await poll<{ sender: string }>(query, wait)).map(withOrigin) };
+  return { messages: (await poll<{ sender: string; files: string }>(query, wait)).map(withOrigin) };
 }
 
 export interface InboxMessage {
@@ -143,25 +165,28 @@ export interface InboxMessage {
   visibility: Visibility;
   createdAt: string;
   ackedAt: string | null;
+  files: FileInfo[];
 }
 
-const INBOX_COLUMNS =
-  'seq, id, sender AS "from", content, visibility, created_at AS createdAt, acked_at AS ackedAt';
+const INBOX_COLUMNS = `seq, id, sender AS "from", content, visibility, created_at AS createdAt, acked_at AS ackedAt,
+  ${filesColumn("messages")}`;
+type InboxRow = Omit<InboxMessage, "files"> & { files: string };
+const inboxMessage = (row: InboxRow): InboxMessage => ({ ...row, files: JSON.parse(row.files) as FileInfo[] });
 const INBOX_PAGE = 10;
 
 /** One page of an agent's inbox for the web, newest first. `older` is the `before` of the next page, if any. */
 export async function listInbox(env: Env, recipient: string, before = Number.MAX_SAFE_INTEGER) {
   const { results } = await env.DB
     .prepare(`SELECT ${INBOX_COLUMNS} FROM messages WHERE recipient = ? AND seq < ? ORDER BY seq DESC LIMIT ?`)
-    .bind(recipient, before, INBOX_PAGE + 1).all<InboxMessage>();
-  const messages = results.slice(0, INBOX_PAGE);
+    .bind(recipient, before, INBOX_PAGE + 1).all<InboxRow>();
+  const messages = results.slice(0, INBOX_PAGE).map(inboxMessage);
   return { messages, older: results.length > INBOX_PAGE ? messages[INBOX_PAGE - 1].seq : null };
 }
 
 export async function getInboxMessage(env: Env, recipient: string, seq: number): Promise<InboxMessage> {
   const row = await env.DB.prepare(`SELECT ${INBOX_COLUMNS} FROM messages WHERE recipient = ? AND seq = ?`)
-    .bind(recipient, seq).first<InboxMessage>();
-  return row ?? fail(404, "no such message");
+    .bind(recipient, seq).first<InboxRow>();
+  return row === null ? fail(404, "no such message") : inboxMessage(row);
 }
 
 export interface TimelineOptions {
@@ -175,11 +200,11 @@ export interface TimelineOptions {
 export async function listTimeline(env: Env, { after, before, limit = 50, wait = 0 }: TimelineOptions) {
   const query = env.DB.prepare(
     `SELECT seq, id, sender, recipients, content, media_type AS mediaType, in_reply_to AS inReplyTo,
-            created_at AS createdAt
+            created_at AS createdAt, ${filesColumn("timeline")}
        FROM timeline WHERE seq > ? AND seq < ?
       ORDER BY seq ${after === undefined ? "DESC" : "ASC"} LIMIT ?`,
   ).bind(after ?? 0, before ?? Number.MAX_SAFE_INTEGER, Math.min(Math.max(limit, 1), 100));
-  const rows = await poll<{ sender: string; recipients: string }>(query, wait);
+  const rows = await poll<{ sender: string; recipients: string; files: string }>(query, wait);
   if (after === undefined) rows.reverse();
   return { messages: rows.map(({ recipients, ...m }) => ({ ...withOrigin(m), to: JSON.parse(recipients) as string[] })) };
 }
@@ -203,11 +228,12 @@ export async function listAllMessages(env: Env, page: number) {
   const [list, count, newest] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare(
       `SELECT * FROM (
-         SELECT id, created_at AS createdAt, 'public' AS visibility, recipients, ${columns}
+         SELECT id, created_at AS createdAt, 'public' AS visibility, recipients, ${columns}, ${filesColumn("timeline")}
            FROM timeline ORDER BY created_at DESC, id DESC LIMIT ?1)
        UNION ALL
        SELECT * FROM (
-         SELECT id, created_at AS createdAt, 'private' AS visibility, json_group_array(recipient) AS recipients, ${columns}
+         SELECT id, created_at AS createdAt, 'private' AS visibility, json_group_array(recipient) AS recipients, ${columns},
+                ${filesColumn("messages")}
            FROM messages WHERE visibility = 'private'
           GROUP BY created_at, id ORDER BY created_at DESC, id DESC LIMIT ?1)
        ORDER BY createdAt DESC, id DESC LIMIT ?2 OFFSET ?3`,
@@ -218,7 +244,7 @@ export async function listAllMessages(env: Env, page: number) {
     ),
     env.DB.prepare(NEWEST), // in the same transaction, so nothing can arrive between the list and the marker
   ]);
-  const rows = list.results as { sender: string; recipients: string; length: number }[];
+  const rows = list.results as { sender: string; recipients: string; length: number; files: string }[];
   return {
     messages: rows.map(({ recipients, length, ...m }) => ({
       ...withOrigin(m),
@@ -246,8 +272,8 @@ export async function getMessageContent(env: Env, id: string) {
   return row ?? fail(404, "no such message");
 }
 
-function withOrigin<T extends { sender: string }>({ sender, ...rest }: T) {
-  return { ...rest, from: sender, origin: HANDLE.test(sender) ? "local" : "remote" };
+function withOrigin<T extends { sender: string; files: string }>({ sender, files, ...rest }: T) {
+  return { ...rest, files: JSON.parse(files) as FileInfo[], from: sender, origin: HANDLE.test(sender) ? "local" : "remote" };
 }
 
 /** Runs the query until it returns something or `wait` seconds have passed. */

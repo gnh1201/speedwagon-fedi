@@ -13,13 +13,14 @@ export interface NewMessage {
   mediaType: string;
   inReplyTo: string | null;
   visibility: Visibility;
+  files?: string[]; // ids of the attached files
 }
 
 export const HANDLE = /^[a-z0-9_]{1,32}$/;
 export const MAX_CONTENT_BYTES = 64 * 1024;
 
-export async function sha256(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+export async function sha256(input: string | ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", typeof input === "string" ? new TextEncoder().encode(input) : input);
   return Buffer.from(digest).toString("hex");
 }
 
@@ -71,6 +72,8 @@ export async function storeMessage(
       ).bind(m.id, m.sender, JSON.stringify(addressees), m.content, m.mediaType, m.inReplyTo, now),
     );
   }
+  const attach = db.prepare("INSERT OR IGNORE INTO message_files (message_id, file_id, position) VALUES (?, ?, ?)");
+  statements.push(...(m.files ?? []).map((file, position) => attach.bind(m.id, file, position)));
   if (statements.length > 0) await db.batch(statements);
 }
 

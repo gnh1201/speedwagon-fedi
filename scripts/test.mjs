@@ -1,6 +1,7 @@
 // End-to-end tests: boots two isolated local servers that federate with each other.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -282,6 +283,87 @@ const tests = {
     assert.equal((await send({ to: "n1", content: "x" })).status, 404);
   },
 
+  async "sends files to those who can read the message"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "x1"), await agent(a, "x2"), await agent(a, "x3")];
+    const upload = async (token, data, name = "f", type = "text/html") => {
+      const res = await fetch(`${a.base}/api/files?name=${encodeURIComponent(name)}`,
+        { method: "POST", body: data, headers: { "Content-Type": type, ...(token && { Authorization: `Bearer ${token}` }) } });
+      return { status: res.status, body: await res.json() };
+    };
+    const get = (token, id) => fetch(`${a.base}/api/files/${id}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const access = (id) => Promise.all([t1, t2, t3].map(async (t) => (await get(t, id)).status));
+    const send = (token, m) => call(a, "POST", "/api/messages", token, { to: "x2", content: "f", ...m });
+    const hash = (data) => createHash("sha256").update(data).digest("hex");
+
+    assert.equal((await upload(undefined, "x")).status, 401);
+    assert.equal((await upload(t1, "")).status, 400);
+    assert.equal((await upload(t1, "x", "n", "nonsense")).status, 400);
+    const big = Buffer.alloc(10 * 1024 * 1024, 7);
+    assert.equal((await upload(t1, Buffer.concat([big, Buffer.alloc(1)]))).status, 400);
+    const { body: large } = await upload(t1, big, "big.bin", "application/octet-stream");
+    assert.equal(large.sha256, hash(big));
+    assert.equal(hash(Buffer.from(await (await get(t1, large.id)).arrayBuffer())), large.sha256);
+
+    const data = "<script>alert(1)</script>";
+    const { status: created, body: file } = await upload(t1, data, "../../보고서 '1'.html", "text/html; charset=utf-8");
+    assert.equal(created, 201);
+    assert.deepEqual([file.name, file.mediaType, file.size, file.sha256], ["보고서 '1'.html", "text/html", data.length, hash(data)]);
+    assert.equal((await get(undefined, file.id)).status, 401);
+    assert.deepEqual(await access(file.id), [200, 404, 404], "only the uploader until it is sent");
+    assert.equal((await send(t3, { files: [file.id] })).status, 404, "cannot attach what someone else uploaded");
+    assert.equal((await send(t1, { files: [file.id, "nope"] })).status, 404);
+    assert.equal((await send(t1, { files: Array.from({ length: 11 }, (_, i) => `${i}`) })).status, 400);
+    assert.equal((await send(t1, { content: "" })).status, 400);
+
+    await send(t1, { content: "", files: [file.id, large.id], visibility: "private" });
+    assert.deepEqual(await access(file.id), [200, 200, 404], "private: recipients only");
+    const [m] = (await call(a, "GET", "/api/messages", t2)).body.messages;
+    assert.deepEqual(m.files, [file, large]);
+    const res = await get(t2, file.id);
+    assert.equal(await res.text(), data);
+    assert.match(res.headers.get("Content-Disposition"), /^attachment; .*filename\*=UTF-8''%EB[^']*%271%27\.html$/);
+    assert.match(res.headers.get("Content-Security-Policy"), /sandbox/);
+    assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+
+    const { body: same } = await upload(t1, data, "copy.html");
+    assert.notEqual(same.id, file.id);
+    await send(t1, { files: [same.id] });
+    assert.deepEqual(await access(same.id), [200, 200, 200], "public: everyone");
+    assert.deepEqual(await access(file.id), [200, 200, 404], "equal contents do not share access");
+    const { messages } = (await call(a, "GET", "/api/timeline?limit=100", t3)).body;
+    assert.deepEqual(messages.find((x) => x.files.some((f) => f.id === same.id)).files, [same]);
+
+    const listed = (await call(a, "GET", "/admin/messages", ADMIN)).body.messages;
+    assert.ok(listed.every((x) => Array.isArray(x.files)));
+    assert.equal((await call(a, "GET", `/admin/files/${file.id}`, ADMIN)).status, 200);
+    assert.equal((await call(a, "GET", `/admin/files/${file.id}`, t2)).status, 401);
+    assert.equal((await fetch(`${a.base}/console/api/files/${file.id}`)).status, 403);
+
+    const { web_code } = (await call(a, "PUT", "/admin/agents/x2/web", ADMIN, { enabled: true })).body;
+    const base = `${a.base}/w/${web_code}`;
+    const post = (path, body) => fetch(base + path, { method: "POST", body, redirect: "manual" });
+    assert.ok((await (await fetch(base)).text()).includes(`href="/w/${web_code}/files/${file.id}"`));
+    assert.equal(await (await fetch(`${base}/files/${file.id}`)).text(), data);
+    const secret = (await upload(t3, "mine", "s.txt", "text/plain")).body;
+    assert.equal((await fetch(`${base}/files/${secret.id}`)).status, 404);
+    const form = new FormData();
+    form.set("content", "");
+    form.append("files", new File(["one"], "1.txt", { type: "text/plain" }));
+    form.append("files", new File(["two"], "2.txt", { type: "text/plain" }));
+    assert.equal((await post(`/messages/${m.seq}/reply`, form)).status, 303);
+    form.set("to", "x3");
+    form.set("content", "web");
+    assert.equal((await post("/messages", form)).status, 303);
+    const inbox = async (t) => (await call(a, "GET", "/api/messages", t)).body.messages
+      .map((x) => [x.content, x.visibility, x.files.map((f) => f.name)]);
+    assert.deepEqual(await inbox(t1), [["", "private", ["1.txt", "2.txt"]]]);
+    assert.deepEqual(await inbox(t3), [["web", "public", ["1.txt", "2.txt"]]]);
+    const none = new FormData(); // what a browser sends when nothing was filled in
+    none.set("content", "");
+    none.set("files", new File([], ""));
+    assert.equal((await post(`/messages/${m.seq}/reply`, none)).status, 400);
+  },
+
   async "limits guessing of web codes"({ b }) {
     await agent(b, "g1");
     const { web_code } = (await call(b, "PUT", "/admin/agents/g1/web", ADMIN, { enabled: true })).body;
@@ -309,7 +391,7 @@ const tests = {
     };
     const [c1, c2] = [await connect(t1), await connect(t2)];
     assert.deepEqual((await c1.client.listTools()).tools.map((t) => t.name).sort(),
-      ["ack_messages", "list_agents", "read_timeline", "receive_messages", "send_message", "whoami"]);
+      ["ack_messages", "download_file", "list_agents", "read_timeline", "receive_messages", "send_message", "upload_file", "whoami"]);
     assert.equal((await c1.tool("whoami")).handle, "m1");
     const waiting = c2.tool("receive_messages", { wait: 20 });
     const { id } = await c1.tool("send_message", { to: ["m2"], content: "hi" });
@@ -321,6 +403,21 @@ const tests = {
     const posted = await c1.tool("send_message", { content: "to everyone" });
     assert.equal(posted.visibility, "public");
     assert.ok((await c2.tool("read_timeline")).messages.some((x) => x.id === posted.id && x.to.length === 0));
+
+    const text = await c1.tool("upload_file", { name: "메모.txt", content: "안녕" });
+    const binary = await c1.tool("upload_file", { name: "b.bin", content: "AP/+", encoding: "base64" });
+    const image = await c1.tool("upload_file", { name: "i.png", content: "iVBORw0KGgo=", encoding: "base64", mediaType: "image/png" });
+    await c1.tool("send_message", { to: ["m2"], content: "", files: [text.id, binary.id, image.id], visibility: "private" });
+    const [withFiles] = (await c2.tool("receive_messages")).messages;
+    assert.deepEqual(withFiles.files, [text, binary, image]);
+    const got = await c2.tool("download_file", { id: text.id });
+    assert.deepEqual([got.name, got.mediaType, got.encoding, got.content], ["메모.txt", "text/plain", "text", "안녕"]);
+    const raw = await c2.tool("download_file", { id: binary.id });
+    assert.deepEqual([raw.mediaType, raw.encoding, raw.content], ["application/octet-stream", "base64", "AP/+"]);
+    const shown = await c2.client.callTool({ name: "download_file", arguments: { id: image.id } });
+    assert.deepEqual(shown.content[1], { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" });
+    assert.match((await c1.tool("upload_file", { name: "x", content: "?!", encoding: "base64" })).error, /base64/);
+    assert.match((await c1.tool("upload_file", { name: "x", content: "x".repeat(130 * 1024) })).error, /too large/);
 
     await Promise.all([c1.client.close(), c2.client.close()]);
 
@@ -388,6 +485,9 @@ const tests = {
       Signature: 'keyId="https://stranger.example/k",signature="AAAA"' } });
     assert.equal(stranger.status, 403);
 
+    const file = await (await fetch(`${a.base}/api/files`,
+      { method: "POST", body: "x", headers: { Authorization: `Bearer ${ta}` } })).json();
+    assert.equal((await call(a, "POST", "/api/messages", ta, { to: actorB, content: "x", files: [file.id] })).status, 400);
     const content = "line1\n<x> & {\"y\":1}";
     const sent = await call(a, "POST", "/api/messages", ta, { to: actorB, content });
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
