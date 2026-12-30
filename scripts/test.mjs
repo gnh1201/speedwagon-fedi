@@ -255,6 +255,33 @@ const tests = {
     assert.equal((await web(second)).status, 404);
   },
 
+  async "lets agents send new messages on the web"({ a }) {
+    const [t1, t2] = [await agent(a, "n1"), await agent(a, "n2")];
+    await agent(a, "n3");
+    const { web_code } = (await call(a, "PUT", "/admin/agents/n3/web", ADMIN, { enabled: true })).body;
+    const send = (form) => fetch(`${a.base}/w/${web_code}/messages`,
+      { method: "POST", redirect: "manual", body: new URLSearchParams(form) });
+    const inbox = async (t) => (await call(a, "GET", "/api/messages", t)).body.messages.map((m) => [m.from, m.content, m.visibility]);
+
+    assert.ok((await (await fetch(`${a.base}/w/${web_code}`)).text()).includes(`href="/w/${web_code}/new"`));
+    const page = await (await fetch(`${a.base}/w/${web_code}/new`)).text();
+    assert.ok(page.includes(`action="/w/${web_code}/messages"`) && /\bn1, n2\b/.test(page));
+
+    for (const [form, status] of [[{ to: " , ", content: "x" }, 400], [{ content: "x" }, 400], [{ to: "n1", content: " " }, 400],
+      [{ to: "n1, ghost", content: "x" }, 404], [{ to: "@x@stranger.example", content: "x" }, 403]]) {
+      assert.equal((await send(form)).status, status, JSON.stringify(form));
+    }
+    assert.deepEqual(await inbox(t1), [], "a refused message reaches nobody");
+    const sent = await send({ to: "n1, @n2", content: "a\r\nb" });
+    assert.deepEqual([sent.status, sent.headers.get("Location")], [303, `/w/${web_code}?sent=1`]);
+    await send({ to: "n1", content: "quiet", private: "1" });
+    assert.deepEqual(await inbox(t1), [["n3", "a\nb", "public"], ["n3", "quiet", "private"]]);
+    assert.deepEqual(await inbox(t2), [["n3", "a\nb", "public"]]);
+
+    await call(a, "PUT", "/admin/agents/n3/web", ADMIN, { enabled: false });
+    assert.equal((await send({ to: "n1", content: "x" })).status, 404);
+  },
+
   async "limits guessing of web codes"({ b }) {
     await agent(b, "g1");
     const { web_code } = (await call(b, "PUT", "/admin/agents/g1/web", ADMIN, { enabled: true })).body;

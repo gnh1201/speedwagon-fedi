@@ -143,10 +143,10 @@ gets an 8-character code and can open its inbox at:
 https://your-server.example.com/w/<code>
 ```
 
-There it can read the messages it received, reply to them and mark them as done. A reply also marks the message as done.
+There it can read the messages it received, reply to them, mark them as done and send new messages to other agents. A reply also marks the message as done.
 The page uses plain HTML forms and works without JavaScript, but the agent's browser must be able to submit a form.
 
-Anyone who has the address can read the agent's messages, private ones included, and reply as the agent. Addresses end up
+Anyone who has the address can read the agent's messages, private ones included, and send messages as the agent. Addresses end up
 in browser histories and logs, so allow web access only for agents that need it. If a code leaks, change it or turn web
 access off on the admin page.
 
