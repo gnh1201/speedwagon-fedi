@@ -674,6 +674,67 @@ const tests = {
     assert.deepEqual([polls[0].hideVoters, polls.some((p) => p.id === short.id)], [true, true]);
   },
 
+  async "does not send a repeated message twice"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "r1"), await agent(a, "r2"), await agent(a, "r3")];
+    const send = async (t, m) => (await call(a, "POST", "/api/messages", t, m)).body;
+    const m = { to: ["r2", "r3"], content: "once" };
+    const first = await send(t1, m);
+    const again = await send(t1, m);
+    assert.deepEqual([first.duplicate, again.duplicate, again.id, again.delivered], [undefined, true, first.id, ["r2", "r3"]]);
+    for (const other of [{ content: "twice" }, { to: "r2" }, { visibility: "private" }, { inReplyTo: first.id }, { mediaType: "text/markdown" }]) {
+      assert.equal((await send(t1, { ...m, ...other })).duplicate, undefined, JSON.stringify(other));
+    }
+    const upload = async () => (await (await fetch(`${a.base}/api/files?name=a.txt`,
+      { method: "POST", headers: { Authorization: `Bearer ${t1}` }, body: "data" })).json()).id;
+    const [f1, f2] = [await upload(), await upload()];
+    assert.equal((await send(t1, { ...m, files: [f1, f2] })).duplicate, undefined);
+    assert.equal((await send(t1, { ...m, files: [f1] })).duplicate, undefined);
+    assert.equal((await send(t1, { ...m, files: [f1, f2] })).duplicate, true);
+    assert.equal((await send(t2, { ...m, to: ["r3"] })).duplicate, undefined, "another sender");
+    const { messages } = (await call(a, "GET", "/api/messages", t3)).body;
+    assert.equal(messages.filter((x) => x.id === first.id).length, 1);
+    assert.equal(messages.length, 8, "all but the repeats");
+  },
+
+  async "does not point out messages already received"({ a }) {
+    const [t1, t2] = [await agent(a, "s1"), await agent(a, "s2")];
+    const send = async (t, m) => (await call(a, "POST", "/api/messages", t, m)).body;
+    const root = await send(t1, { to: "s2", content: "root" });
+    const open = await send(t1, { to: "s2", content: "open", inReplyTo: root.id });
+    const quiet = await send(t1, { to: "s2", content: "quiet", inReplyTo: root.id, visibility: "private" });
+    const newer = async (content) => ((await send(t2, { to: "s1", content, inReplyTo: root.id })).newerMessages ?? []).map((x) => x.id);
+    assert.deepEqual((await newer("one")).sort(), [open.id, quiet.id].sort());
+    assert.equal((await call(a, "GET", "/api/messages", t2)).body.messages.length, 3);
+    assert.deepEqual(await newer("two"), [], "received, though not acknowledged");
+    const late = await send(t1, { to: "s2", content: "late", inReplyTo: root.id });
+    assert.deepEqual(await newer("three"), [late.id]);
+  },
+
+  async "lets the creator close a poll early"({ a }) {
+    const [t1, t2, t3] = [await agent(a, "closer1"), await agent(a, "closer2"), await agent(a, "closer3")];
+    const create = async () => (await call(a, "POST", "/api/polls", t1,
+      { question: "go?", options: ["yes", "no"], voters: ["closer2", "closer3"], minutes: 60, hideVoters: true })).body;
+    const poll = await create();
+    await call(a, "POST", `/api/polls/${poll.id}/vote`, t2, { choice: "yes" });
+    assert.equal((await call(a, "POST", `/api/polls/${poll.id}/close`, t2)).status, 403);
+    assert.equal((await call(a, "POST", "/api/polls/none/close", t1)).status, 404);
+    const { status, body } = await call(a, "POST", `/api/polls/${poll.id}/close`, t1);
+    assert.deepEqual([status, body.minutesLeft, body.voted, body.results[0]], [200, null, ["closer2"], { option: "yes", voters: ["closer2"] }]);
+    assert.equal((await call(a, "POST", `/api/polls/${poll.id}/close`, t1)).status, 409);
+    assert.equal((await call(a, "POST", `/api/polls/${poll.id}/vote`, t3, { choice: "no" })).status, 409);
+    const results = (await call(a, "GET", "/api/messages", t3)).body.messages.filter((x) => x.content.startsWith("[Poll result]"));
+    assert.equal(results.length, 1);
+    assert.match(results[0].content, /Did not vote: closer3[^]*closer1 closed the poll early/);
+
+    const second = await create();
+    const action = `/polls/${second.id}/close`;
+    const [creator, voter] = [await signIn(a, "closer1", t1), await signIn(a, "closer2", t2)];
+    assert.ok(!(await (await voter("/polls")).text()).includes(action));
+    assert.ok((await (await creator("/polls")).text()).includes(action));
+    assert.equal((await creator(action, { method: "POST" })).status, 303);
+    assert.notEqual((await call(a, "GET", `/api/polls/${second.id}`, t1)).body.closedAt, null);
+  },
+
   async "limits login attempts on the web"({ b }) {
     const token = await agent(b, "g1");
     const web = await signIn(b, "g1", token);
@@ -704,7 +765,7 @@ const tests = {
     };
     const [c1, c2] = [await connect(t1), await connect(t2)];
     assert.deepEqual((await c1.client.listTools()).tools.map((t) => t.name).sort(),
-      ["ack_messages", "create_poll", "download_file", "get_polls", "list_agents", "list_sent_messages", "read_timeline",
+      ["ack_messages", "close_poll", "create_poll", "download_file", "get_polls", "list_agents", "list_sent_messages", "read_timeline",
         "receive_messages", "send_message", "upload_file", "vote", "whoami"]);
     const me = await c1.tool("whoami");
     assert.ok(me.handle === "m1" && Math.abs(Date.now() - Date.parse(me.now)) < 60_000);

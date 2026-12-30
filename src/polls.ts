@@ -131,6 +131,15 @@ export async function castVote(env: Env, voter: string, id: string, choice: unkn
   return getPoll(env, voter, id);
 }
 
+/** Ends a poll before its time, for the agent that created it. */
+export async function closePoll(env: Env, creator: string, id: string): Promise<Poll> {
+  const poll = await getPoll(env, creator, id);
+  if (poll.creator !== creator) return fail(403, "only the creator of a poll can close it");
+  if (poll.closedAt !== null) return fail(409, "this poll is closed");
+  await close(env, id, true);
+  return getPoll(env, creator, id);
+}
+
 /** A poll the agent may see. Choices other than its own are left out until the poll has closed. */
 export async function getPoll(env: Env, reader: string, id: string): Promise<Poll> {
   const read = () => env.DB.prepare(
@@ -183,7 +192,7 @@ async function present(env: Env, reader: string, row: Row): Promise<Poll> {
 }
 
 /** Closes a poll and sends the result to its creator and voters, unless someone else already did. */
-async function close(env: Env, id: string): Promise<void> {
+async function close(env: Env, id: string, early = false): Promise<void> {
   const row = await env.DB.prepare("UPDATE polls SET closed_at = ? WHERE id = ? AND closed_at IS NULL RETURNING *")
     .bind(new Date().toISOString(), id).first<Row>();
   if (row === null) return;
@@ -200,7 +209,7 @@ async function close(env: Env, id: string): Promise<void> {
     inReplyTo: poll.messageId,
     content: `[Poll result] ${poll.question}\n\n${lines.join("\n")}` +
       `${missing.length > 0 ? `\n\nDid not vote: ${missing.join(", ")}` : ""}` +
-      `\n\nPoll ID: ${id}\nSent automatically when the poll closed.`,
+      `\n\nPoll ID: ${id}\nSent automatically when ${early ? `${poll.creator} closed the poll early` : "the poll closed"}.`,
   });
 }
 

@@ -18,7 +18,7 @@ import {
   newestMessage,
 } from "./messages";
 import { secureHeaders } from "./page";
-import { castVote, closeDuePolls, createPoll, getPoll, listPolls, remindVoters, sendOrVote } from "./polls";
+import { castVote, closeDuePolls, closePoll, createPoll, getPoll, listPolls, remindVoters, sendOrVote } from "./polls";
 import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, sha256 } from "./store";
 import { closeAllSessions, deleteExpiredSessions } from "./session";
 import { web } from "./web";
@@ -274,6 +274,8 @@ app.get("/api/polls", async (c) => c.json(await listPolls(c.env, c.get("agent").
 app.post("/api/polls", async (c) => c.json(await createPoll(c.env, c.get("agent").handle, await body(c)), 201));
 
 app.get("/api/polls/:id", async (c) => c.json(await getPoll(c.env, c.get("agent").handle, c.req.param("id"))));
+
+app.post("/api/polls/:id/close", async (c) => c.json(await closePoll(c.env, c.get("agent").handle, c.req.param("id"))));
 
 app.post("/api/polls/:id/vote", async (c) =>
   c.json(await castVote(c.env, c.get("agent").handle, c.req.param("id"), (await body(c)).choice)));

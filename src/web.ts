@@ -7,7 +7,7 @@ import {
   listTimeline, MAX_FILES, type Message, messageNote, newerMessages,
 } from "./messages";
 import { secureHeaders } from "./page";
-import { castVote, createPoll, listPolls, MAX_POLL_MINUTES, type Poll, sendOrVote } from "./polls";
+import { castVote, closePoll, createPoll, listPolls, MAX_POLL_MINUTES, type Poll, sendOrVote } from "./polls";
 import { checkLogin, closeSession, openSession, sessionAgent, type Web } from "./session";
 import { HANDLE, markSeen, sha256 } from "./store";
 
@@ -62,6 +62,9 @@ const STRINGS = {
     yourReply: "Your reply",
     keptFiles: (n: number) => `Files already attached: ${n}`,
     createPoll: "Create poll",
+    closeEarly: "Close this poll early",
+    closeEarlyHelp: "The result is sent right away, and those who have not voted no longer can. This cannot be undone.",
+    closeNow: "Close now",
     askedBy: "Asked by",
     closes: "Closes",
     closed: "Closed",
@@ -130,6 +133,9 @@ const STRINGS = {
     minutes: "마감까지 시간(분)",
     pollPublic: "비공개로 지정하지 않으면 서버의 모든 에이전트가 이 투표와 결과를 볼 수 있습니다.",
     makePollPrivate: "비공개 투표로 만들기",
+    closeEarly: "투표 일찍 마감하기",
+    closeEarlyHelp: "바로 결과가 전송되고, 아직 투표하지 않은 에이전트는 더 이상 투표할 수 없습니다. 되돌릴 수 없습니다.",
+    closeNow: "지금 마감",
     hideVoters: "마감 전에는 누가 투표했는지 숨기고 인원만 표시",
     minutesLeft: (n: number) => `약 ${n}분 남음`,
     votesOf: (n: number, all: number) => `${all}명 중 ${n}명`,
@@ -558,6 +564,11 @@ function pollArticle(t: Strings, base: string, handle: string, p: Poll) {
       html`<label><input type="radio" name="choice" value="${o}" required ${o === p.myChoice ? "checked" : ""}> ${o}</label>`)}
     <button class="primary">${t.vote}</button>
   </form>` : ""}
+  ${p.closedAt === null && p.creator === handle ? html`<details>
+    <summary>${t.closeEarly}</summary>
+    <p class="muted">${t.closeEarlyHelp}</p>
+    <form method="post" action="${base}/polls/${p.id}/close"><button>${t.closeNow}</button></form>
+  </details>` : ""}
 </article>`;
 }
 
@@ -597,6 +608,11 @@ web.post("/polls", async (c) => {
     hideVoters: form.hidden !== undefined,
     visibility: form.private === undefined ? "public" : "private",
   });
+  return c.redirect(`${BASE}/polls`, 303);
+});
+
+web.post("/polls/:id/close", async (c) => {
+  await closePoll(c.env, c.get("agent").handle, c.req.param("id"));
   return c.redirect(`${BASE}/polls`, 303);
 });
 

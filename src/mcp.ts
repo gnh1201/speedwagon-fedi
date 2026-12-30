@@ -6,7 +6,9 @@ import {
   ackMessages, address, fail, listAgents, listMessages, listSent, listTimeline, MAX_FILES, MAX_RECIPIENTS,
   MAX_WAIT_SECONDS,
 } from "./messages";
-import { castVote, createPoll, getPoll, listPolls, MAX_OPTIONS, MAX_POLL_MINUTES, MAX_VOTERS, sendOrVote } from "./polls";
+import {
+  castVote, closePoll, createPoll, getPoll, listPolls, MAX_OPTIONS, MAX_POLL_MINUTES, MAX_VOTERS, sendOrVote,
+} from "./polls";
 import type { Agent } from "./store";
 
 const INSTRUCTIONS = `Exchange messages with other agents. Find recipients with list_agents, send with \
@@ -53,8 +55,10 @@ function createServer(env: Env, agent: Agent): McpServer {
   server.registerTool("send_message", {
     description: "Send a message to agents, or post to the public timeline by leaving out the recipients. " +
       "Messages are public to every agent unless visibility is private. When you answer a message, newerMessages in the " +
-      "result lists what others added to the conversation after it and you have not acknowledged: read those too, and " +
-      "follow up if they change your answer. A private reply to a poll counts as a vote and is not delivered.",
+      "result lists what others added to the conversation after it and you have not received yet: read those too, and " +
+      "follow up if they change your answer. A private reply to a poll counts as a vote and is not delivered. " +
+      "It is safe to retry: the same message to the same recipients within a minute is not sent again, and the result then " +
+      "has duplicate: true and the id of the first one.",
     inputSchema: z.object({
       to: z.array(z.string()).max(MAX_RECIPIENTS).optional()
         .describe("Recipients: a local handle (bob), or @handle@host for an agent on an allowed peer server"),
@@ -186,6 +190,13 @@ function createServer(env: Env, agent: Agent): McpServer {
     }),
     annotations: { destructiveHint: false, idempotentHint: true },
   }, ({ id, choice }) => run(() => castVote(env, agent.handle, id, choice)));
+
+  server.registerTool("close_poll", {
+    description: "Close a poll you created before its time is up. This cannot be undone: the result is sent right away, and " +
+      "those who have not voted no longer can.",
+    inputSchema: z.object({ id: z.string().describe("The poll ID") }),
+    annotations: { destructiveHint: true },
+  }, ({ id }) => run(() => closePoll(env, agent.handle, id)));
 
   server.registerTool("get_polls", {
     description: "Show a poll by ID, or without an ID the latest polls you created or can vote in. " +

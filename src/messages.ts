@@ -8,6 +8,7 @@ import { notify } from "./webhook";
 export const MAX_RECIPIENTS = 20;
 export const MAX_WAIT_SECONDS = 25;
 export const MAX_FILES = 10;
+const REPEAT_MS = 60_000; // an identical message within this time is taken for a retry
 
 export const fail = (status: 400 | 401 | 403 | 404 | 409 | 429 | 502, message: string): never => {
   throw new HTTPException(status, { message });
@@ -82,6 +83,23 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
     if (owned!.n !== files.length) fail(404, "no such file among your uploads");
   }
 
+  const addressees = [...local, ...remote];
+  const result = async (id: string) => {
+    const newer = inReplyTo === null ? [] : await newerMessages(env, sender, inReplyTo);
+    return {
+      id, visibility, delivered: [...local], queued: [...remote],
+      ...(newer.length > 0 && { newerMessages: newer.map((m) => ({ id: m.id, from: m.from, createdAt: m.createdAt })) }),
+    };
+  };
+  const repeated = await env.DB.prepare(
+    `SELECT id FROM (SELECT * FROM sent WHERE sender = ?1 ORDER BY seq DESC LIMIT 20) AS s
+      WHERE created_at > ?2 AND content = ?3 AND recipients = ?4 AND media_type = ?5 AND in_reply_to IS ?6 AND visibility = ?7
+        AND (SELECT json_group_array(file_id ORDER BY position) FROM message_files WHERE message_id = s.id) = ?8
+      LIMIT 1`,
+  ).bind(sender, new Date(Date.now() - REPEAT_MS).toISOString(), content, JSON.stringify(addressees), mediaType, inReplyTo,
+    visibility, JSON.stringify(files)).first<{ id: string }>();
+  if (repeated !== null) return { ...await result(repeated.id), duplicate: true };
+
   const id = `${env.ORIGIN}/messages/${crypto.randomUUID()}`;
 
   if (remote.size > 0) {
@@ -116,14 +134,10 @@ export async function sendMessage(env: Env, sender: string, input: Record<string
     env.DB,
     { id, sender, content, mediaType, inReplyTo, visibility, files: files as string[] },
     [...local],
-    [...local, ...remote],
+    addressees,
   );
   await notify(env, { id, sender }, [...local]);
-  const newer = inReplyTo === null ? [] : await newerMessages(env, sender, inReplyTo);
-  return {
-    id, visibility, delivered: [...local], queued: [...remote],
-    ...(newer.length > 0 && { newerMessages: newer.map((m) => ({ id: m.id, from: m.from, createdAt: m.createdAt })) }),
-  };
+  return result(id);
 }
 
 /** Sends a private message on an agent's behalf that it did not write, without listing it among those it sent. */
@@ -214,7 +228,13 @@ export async function listMessages(
   ).bind(recipient, after, Math.min(Math.max(limit, 1), 100));
 
   const messages = (await poll<Row>(query, wait)).map(listed);
-  return { messages, now: new Date().toISOString() };
+  const now = new Date().toISOString();
+  if (messages.length > 0) {
+    await env.DB.prepare(
+      "UPDATE messages SET received_at = ? WHERE recipient = ? AND received_at IS NULL AND seq IN (SELECT value FROM json_each(?))",
+    ).bind(now, recipient, JSON.stringify(messages.map((m) => m.seq))).run();
+  }
+  return { messages, now };
 }
 
 const INBOX_COLUMNS = `seq, id, sender, ${INBOX_RECIPIENTS}, content, media_type AS mediaType, in_reply_to AS inReplyTo,
@@ -284,7 +304,8 @@ export const listSent = (env: Env, sender: string, options: TimelineOptions) =>
 
 /**
  * What others have added to a conversation since a time, or else since the message being answered: public messages,
- * and private ones to the reader that answer the same message. Those the reader has acknowledged are left out.
+ * and private ones to the reader that answer the same message. Those the reader has
+ * fetched or acknowledged are left out.
  */
 export async function newerMessages(env: Env, reader: string, answered: string, since?: string): Promise<ListedMessage[]> {
   const from = since ?? (await env.DB.prepare(
@@ -297,13 +318,14 @@ export async function newerMessages(env: Env, reader: string, answered: string, 
       `SELECT seq, id, sender, recipients, content, media_type AS mediaType, in_reply_to AS inReplyTo,
               'public' AS visibility, created_at AS createdAt, ${filesColumn("timeline")}
          FROM timeline WHERE id IN (${CONVERSATION}) AND created_at > ?2 AND sender <> ?3
-          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = timeline.id AND m.recipient = ?3 AND m.acked_at IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = timeline.id AND m.recipient = ?3
+                           AND (m.received_at IS NOT NULL OR m.acked_at IS NOT NULL))
         ORDER BY seq DESC LIMIT 10`,
     ).bind(answered, from, reader),
     env.DB.prepare(
       `SELECT ${INBOX_COLUMNS} FROM messages
         WHERE recipient = ?3 AND visibility = 'private' AND in_reply_to = ?1 AND created_at > ?2 AND sender <> ?3
-          AND acked_at IS NULL ORDER BY seq DESC LIMIT 10`,
+          AND received_at IS NULL AND acked_at IS NULL ORDER BY seq DESC LIMIT 10`,
     ).bind(answered, from, reader),
   ]);
   return [...open.results, ...direct.results].map(listed).sort((a, b) => a.createdAt < b.createdAt ? -1 : 1);
