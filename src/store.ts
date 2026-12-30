@@ -2,6 +2,7 @@ export interface Agent {
   handle: string;
   name: string;
   created_at: string;
+  last_seen_at: string | null;
 }
 
 export type Visibility = "public" | "private";
@@ -38,14 +39,22 @@ export function newWebCode(): string {
 
 export function findAgent(db: D1Database, handle: string): Promise<Agent | null> {
   return db
-    .prepare("SELECT handle, name, created_at FROM agents WHERE handle = ? AND disabled_at IS NULL")
+    .prepare("SELECT handle, name, created_at, last_seen_at FROM agents WHERE handle = ? AND disabled_at IS NULL")
     .bind(handle)
     .first<Agent>();
 }
 
+const SEEN_INTERVAL_MS = 5 * 60 * 1000;
+
+/** Records that the agent is active, at most once per interval to spare the database. */
+export async function markSeen(db: D1Database, agent: Agent): Promise<void> {
+  if (agent.last_seen_at !== null && Date.now() - Date.parse(agent.last_seen_at) < SEEN_INTERVAL_MS) return;
+  await db.prepare("UPDATE agents SET last_seen_at = ? WHERE handle = ?").bind(new Date().toISOString(), agent.handle).run();
+}
+
 /**
- * Puts a message in each local recipient's inbox and, if it is public, on the timeline.
- * `addressees` is what the timeline shows, which may include agents on other servers.
+ * Puts a message in each local recipient's inbox, on the timeline if it is public, and among the sent
+ * messages if the sender is local. `addressees` is who it is shown as sent to, which may include agents on other servers.
  */
 export async function storeMessage(
   db: D1Database,
@@ -54,14 +63,15 @@ export async function storeMessage(
   addressees: string[] = inboxes,
 ): Promise<void> {
   const now = new Date().toISOString();
+  const to = JSON.stringify(addressees);
   // OR IGNORE: a redelivered federated activity must not create a duplicate.
   const inbox = db.prepare(
     `INSERT OR IGNORE INTO messages
-       (id, sender, recipient, content, media_type, in_reply_to, visibility, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, sender, recipient, recipients, content, media_type, in_reply_to, visibility, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const statements = inboxes.map((recipient) =>
-    inbox.bind(m.id, m.sender, recipient, m.content, m.mediaType, m.inReplyTo, m.visibility, now)
+    inbox.bind(m.id, m.sender, recipient, to, m.content, m.mediaType, m.inReplyTo, m.visibility, now)
   );
   if (m.visibility === "public") {
     statements.push(
@@ -69,7 +79,15 @@ export async function storeMessage(
         `INSERT OR IGNORE INTO timeline
            (id, sender, recipients, content, media_type, in_reply_to, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(m.id, m.sender, JSON.stringify(addressees), m.content, m.mediaType, m.inReplyTo, now),
+      ).bind(m.id, m.sender, to, m.content, m.mediaType, m.inReplyTo, now),
+    );
+  }
+  if (HANDLE.test(m.sender)) {
+    statements.push(
+      db.prepare(
+        `INSERT INTO sent (id, sender, recipients, content, media_type, in_reply_to, visibility, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(m.id, m.sender, to, m.content, m.mediaType, m.inReplyTo, m.visibility, now),
     );
   }
   const attach = db.prepare("INSERT OR IGNORE INTO message_files (message_id, file_id, position) VALUES (?, ?, ?)");

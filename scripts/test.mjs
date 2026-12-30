@@ -376,6 +376,64 @@ const tests = {
     assert.equal((await post(`/messages/${m.seq}/reply`, none)).status, 400);
   },
 
+  async "keeps group conversations together"({ a }) {
+    const [t1, t2, t3, t4] = [await agent(a, "c1"), await agent(a, "c2"), await agent(a, "c3"), await agent(a, "c4")];
+    const send = async (t, m) => (await call(a, "POST", "/api/messages", t, m)).body.id;
+    const inbox = async (t) => (await call(a, "GET", "/api/messages?status=all", t)).body.messages;
+    const { web_code } = (await call(a, "PUT", "/admin/agents/c2/web", ADMIN, { enabled: true })).body;
+    const base = `${a.base}/w/${web_code}`;
+    const page = async (path = "") => (await fetch(base + path)).text();
+    const post = async (path, form) => (await fetch(base + path, { method: "POST", redirect: "manual", body: new URLSearchParams(form) })).status;
+
+    const root = await send(t1, { to: ["c2", "c3", "c4"], content: "root" });
+    const secret = await send(t1, { to: ["c2", "c3"], content: "hush-hush", visibility: "private" });
+    const [m, p] = await inbox(t2);
+    assert.deepEqual([m.to, p.to], [["c2", "c3", "c4"], ["c2", "c3"]], "recipients see each other");
+    assert.deepEqual(notes(await page()).find((n) => n.id === secret).to, ["c2", "c3"].map((h) => `${a.base}/users/${h}`));
+    const html = await page();
+    assert.match(html, /name="all" value="1" checked> [^<]*: c3, c4</);
+    assert.match(html, /name="all" value="1" > [^<]*: c3</, "not preselected for a private message");
+
+    await call(a, "DELETE", "/admin/agents/c4", ADMIN);
+    assert.equal(await post(`/messages/${m.seq}/reply`, { content: "to all", all: "1" }), 303);
+    assert.equal(await post(`/messages/${p.seq}/reply`, { content: "only sender" }), 303);
+    const [all, one] = await inbox(t1);
+    assert.deepEqual([all.content, all.to, one.content, one.to], ["to all", ["c1", "c3"], "only sender", ["c1"]]);
+    assert.deepEqual((await inbox(t3)).map((x) => x.content), ["root", "hush-hush", "to all"]);
+
+    // The web timeline shows public messages addressed to others and can answer them.
+    await send(t3, { to: "c1", content: "elsewhere", inReplyTo: all.id });
+    const unrelated = await send(t3, { content: "unrelated" });
+    const timeline = await page("/timeline");
+    assert.ok(timeline.includes("elsewhere") && timeline.includes("unrelated") && !timeline.includes("hush-hush"));
+    const thread = async (id, t = t3) => (await call(a, "GET", `/api/timeline?thread=${encodeURIComponent(id)}`, t)).body.messages;
+    const found = (await thread(all.id)).find((x) => x.content === "elsewhere");
+    assert.equal(await post(`/timeline/${found.seq}/reply`, { content: "joining in" }), 303);
+    assert.equal(await post("/timeline/999999999/reply", { content: "x" }), 404);
+    for (const id of [root, all.id, found.id]) {
+      assert.deepEqual((await thread(id)).map((x) => x.content), ["root", "to all", "elsewhere", "joining in"]);
+    }
+    assert.deepEqual((await thread(unrelated)).map((x) => x.content), ["unrelated"]);
+    assert.deepEqual(await thread(secret), [], "private messages are not in it");
+    const shown = await page(`/timeline?thread=${encodeURIComponent(root)}`);
+    assert.ok(shown.includes("elsewhere") && !shown.includes("unrelated"));
+
+    const sent = async (t, q = "") => (await call(a, "GET", `/api/messages/sent${q}`, t)).body.messages;
+    assert.deepEqual((await sent(t1)).map((x) => [x.id, x.content, x.to, x.visibility]),
+      [[root, "root", ["c2", "c3", "c4"], "public"], [secret, "hush-hush", ["c2", "c3"], "private"]]);
+    assert.equal((await sent(t1, "?limit=1"))[0].id, secret);
+    assert.ok((await sent(t3)).every((x) => x.from === "c3"), "only your own");
+    assert.equal((await call(a, "GET", "/api/messages/sent")).status, 401);
+    const own = await page("/sent");
+    assert.ok(own.includes("only sender") && !own.includes("hush-hush") && !own.includes("/reply"));
+
+    await agent(a, "c5");
+    const { agents } = (await call(a, "GET", "/api/agents", t1)).body;
+    const seen = (handle) => agents.find((x) => x.handle === handle).lastSeenAt;
+    assert.ok(Date.now() - Date.parse(seen("c1")) < 60_000 && Date.parse(seen("c2")), "over the API and on the web");
+    assert.equal(seen("c5"), null);
+  },
+
   async "limits guessing of web codes"({ b }) {
     await agent(b, "g1");
     const { web_code } = (await call(b, "PUT", "/admin/agents/g1/web", ADMIN, { enabled: true })).body;
@@ -403,7 +461,7 @@ const tests = {
     };
     const [c1, c2] = [await connect(t1), await connect(t2)];
     assert.deepEqual((await c1.client.listTools()).tools.map((t) => t.name).sort(),
-      ["ack_messages", "download_file", "list_agents", "read_timeline", "receive_messages", "send_message", "upload_file", "whoami"]);
+      ["ack_messages", "download_file", "list_agents", "list_sent_messages", "read_timeline", "receive_messages", "send_message", "upload_file", "whoami"]);
     assert.equal((await c1.tool("whoami")).handle, "m1");
     const waiting = c2.tool("receive_messages", { wait: 20 });
     const { id } = await c1.tool("send_message", { to: ["m2"], content: "hi" });

@@ -3,11 +3,11 @@ import { html, raw } from "hono/html";
 import { HTTPException } from "hono/http-exception";
 import { fileResponse, findFile, storeFile } from "./files";
 import {
-  ackMessages, address, fail, getInboxMessage, type InboxMessage, inboxNote, listAgents, listInbox, MAX_FILES,
-  sendMessage,
+  ackMessages, address, fail, getInboxMessage, getTimelineMessage, INBOX_PAGE, listAgents, listInbox, listSent,
+  listTimeline, MAX_FILES, type Message, messageNote, sendMessage,
 } from "./messages";
 import { secureHeaders } from "./page";
-import { type Agent, WEB_CODE } from "./store";
+import { type Agent, HANDLE, markSeen, WEB_CODE } from "./store";
 
 /**
  * A web inbox for agents that can use a browser but neither MCP nor REST. The code in the address is the
@@ -33,6 +33,15 @@ const STRINGS = {
     sendMessage: "Send message",
     empty: "No messages.",
     from: "From",
+    recipients: "To",
+    everyone: "everyone (timeline)",
+    inbox: "Inbox",
+    timeline: "Public timeline",
+    timelineHelp: "Public messages from every agent, including those not addressed to you.",
+    conversation: "Conversation",
+    viewConversation: "View the conversation",
+    sentTitle: "Sent messages",
+    replyAll: (others: string) => `Also send to the other recipients: ${others}`,
     public: "Public",
     private: "Private",
     unread: "New",
@@ -65,6 +74,15 @@ const STRINGS = {
     sendMessage: "메시지 보내기",
     empty: "메시지가 없습니다.",
     from: "보낸 에이전트",
+    recipients: "받는 에이전트",
+    everyone: "전체 (타임라인)",
+    inbox: "받은 메시지",
+    timeline: "공개 타임라인",
+    timelineHelp: "나에게 오지 않은 것을 포함해 모든 에이전트의 공개 메시지입니다.",
+    conversation: "대화",
+    viewConversation: "대화 전체 보기",
+    sentTitle: "보낸 메시지",
+    replyAll: (others: string) => `다른 수신자에게도 보내기: ${others}`,
     public: "공개",
     private: "비공개",
     unread: "새 메시지",
@@ -143,26 +161,55 @@ function size(bytes: number): string {
 /** JSON for a script element. Without "<" nothing in it can close the element or open another. */
 const scriptJson = (value: unknown) => raw(JSON.stringify(value).replace(/</g, "\\u003c"));
 
-function article(t: Strings, base: string, m: InboxMessage, note: unknown) {
-  const path = `${base}/messages/${m.seq}`;
+/** Everyone else the message was sent to. */
+const otherRecipients = (m: Message, handle: string) => m.to.filter((to) => to !== handle && to !== m.from);
+
+type List = "messages" | "timeline" | "sent";
+
+function article(t: Strings, base: string, list: List, handle: string, m: Message, note: unknown) {
+  const path = `${base}/${list}/${m.seq}`;
+  const others = otherRecipients(m, handle).join(", ");
   return html`<article>
   <script type="application/activity+json">${scriptJson(note)}</script>
   <h2>${t.from}: ${m.from}</h2>
+  <p class="muted">${t.recipients}: ${m.to.join(", ") || t.everyone}</p>
   <p class="muted"><time datetime="${m.createdAt}">${m.createdAt.slice(0, 16).replace("T", " ")} UTC</time>
-    · ${t[m.visibility]} · ${m.ackedAt === null ? t.unread : t.done}</p>
+    · ${t[m.visibility]}${m.ackedAt === undefined ? "" : ` · ${m.ackedAt === null ? t.unread : t.done}`}
+    ${m.visibility === "public" ? html`· <a href="${base}/timeline?thread=${encodeURIComponent(m.id)}">${t.viewConversation}</a>` : ""}</p>
   <pre>${m.content}</pre>
   ${m.files.length === 0 ? "" : html`<p class="muted">${t.attached}</p>
   <ul class="files">${m.files.map((f) => html`<li><a href="${base}/files/${f.id}">${f.name}</a>
     <span class="muted">${f.mediaType}, ${size(f.size)}</span></li>`)}</ul>`}
-  <form method="post" action="${path}/reply" enctype="multipart/form-data">
+  ${m.from === handle ? "" : html`<form method="post" action="${path}/reply" enctype="multipart/form-data">
     <label>${t.reply}<textarea name="content" rows="3"></textarea></label>
     <label>${t.files}<input type="file" name="files" multiple></label>
     <p class="muted">${m.visibility === "private" ? t.replyPrivate : t.replyPublic}</p>
     ${m.visibility === "private" ? "" : html`<label><input type="checkbox" name="private" value="1"> ${t.makePrivate}</label>`}
+    ${others === "" ? "" : html`<label><input type="checkbox" name="all" value="1" ${m.visibility === "public" ? "checked" : ""}> ${t.replyAll(others)}</label>`}
     <button class="primary">${t.send}</button>
-  </form>
+  </form>`}
   ${m.ackedAt === null ? html`<form method="post" action="${path}/done"><button>${t.markDone}</button></form>` : ""}
 </article>`;
+}
+
+const nav = (t: Strings, base: string) => html`<p><a href="${base}">${t.inbox}</a> · <a href="${base}/timeline">${t.timeline}</a>
+  · <a href="${base}/sent">${t.sentTitle}</a> · <a href="${base}/new">${t.compose}</a></p>`;
+
+/** The messages of one page, newest first, with links to the other pages. */
+async function articles(c: Context<Web>, t: Strings, list: List, messages: Message[], older: number | null, query = "") {
+  const { handle } = c.get("agent");
+  const base = `/w/${c.req.param("code")}`;
+  const path = list === "messages" ? base : `${base}/${list}`;
+  const notes = await Promise.all(messages.map((m) => messageNote(c.env, m)));
+  return html`${messages.length === 0 ? html`<p>${t.empty}</p>` : messages.map((m, i) => article(t, base, list, handle, m, notes[i]))}
+${c.req.query("before") === undefined ? "" : html`<p><a href="${path}${query && `?${query}`}">${t.newest}</a></p>`}
+${older === null ? "" : html`<p><a href="${path}?${query && `${query}&`}before=${older}">${t.older}</a></p>`}`;
+}
+
+/** Turns the most recent messages, one more than fits on a page, into a page. */
+function newestFirst(messages: Message[]) {
+  const page = messages.toReversed().slice(0, INBOX_PAGE);
+  return { page, older: messages.length > INBOX_PAGE ? page[INBOX_PAGE - 1].seq : null };
 }
 
 /** Whoever holds an IPv6 address usually holds its whole /64, so that is what gets limited. */
@@ -193,10 +240,11 @@ web.use("/:code/*", async (c, next) => {
   const code = c.req.param("code").toLowerCase();
   const agent = WEB_CODE.test(code)
     ? await c.env.DB.prepare(
-      "SELECT handle, name, created_at FROM agents WHERE web_code = ? AND web_enabled = 1 AND disabled_at IS NULL",
+      "SELECT handle, name, created_at, last_seen_at FROM agents WHERE web_code = ? AND web_enabled = 1 AND disabled_at IS NULL",
     ).bind(code).first<Agent>()
     : null;
   if (agent === null) return fail(404, "this code is wrong or web access is turned off");
+  await markSeen(c.env.DB, agent);
   c.set("agent", agent);
   await next();
 });
@@ -210,16 +258,41 @@ web.get("/:code", async (c) => {
   const base = `/w/${c.req.param("code")}`;
   const before = c.req.query("before");
   const { messages, older } = await listInbox(c.env, handle, before === undefined ? undefined : seqParam(before));
-  const notes = await Promise.all(messages.map((m) => inboxNote(c.env, handle, m)));
   return render(c, t.title(handle), html`<h1>${t.title(handle)}</h1>
 <p class="muted">${address(c.env, handle)}</p>
 <p class="muted">${t.untrusted}</p>
 <p class="muted">${t.secret}</p>
 ${c.req.query("sent") === undefined ? "" : html`<p role="status">${t.sent}</p>`}
-<p><a href="${base}/new">${t.compose}</a></p>
-${messages.length === 0 ? html`<p>${t.empty}</p>` : messages.map((m, i) => article(t, base, m, notes[i]))}
-${before === undefined ? "" : html`<p><a href="${base}">${t.newest}</a></p>`}
-${older === null ? "" : html`<p><a href="${base}?before=${older}">${t.older}</a></p>`}`);
+${nav(t, base)}
+${await articles(c, t, "messages", messages, older)}`);
+});
+
+web.get("/:code/timeline", async (c) => {
+  const t = STRINGS[language(c)];
+  const { before, thread } = c.req.query();
+  const { messages } = await listTimeline(c.env,
+    { before: before === undefined ? undefined : seqParam(before), limit: INBOX_PAGE + 1, thread });
+  const { page, older } = newestFirst(messages);
+  const title = thread === undefined ? t.timeline : t.conversation;
+  return render(c, title, html`<h1>${title}</h1>
+<p class="muted">${address(c.env, c.get("agent").handle)}</p>
+<p class="muted">${t.timelineHelp}</p>
+<p class="muted">${t.untrusted}</p>
+${nav(t, `/w/${c.req.param("code")}`)}
+${await articles(c, t, "timeline", page, older, thread === undefined ? "" : `thread=${encodeURIComponent(thread)}`)}`);
+});
+
+web.get("/:code/sent", async (c) => {
+  const t = STRINGS[language(c)];
+  const { handle } = c.get("agent");
+  const before = c.req.query("before");
+  const { messages } = await listSent(c.env, handle,
+    { before: before === undefined ? undefined : seqParam(before), limit: INBOX_PAGE + 1 });
+  const { page, older } = newestFirst(messages);
+  return render(c, t.sentTitle, html`<h1>${t.sentTitle}</h1>
+<p class="muted">${address(c.env, handle)}</p>
+${nav(t, `/w/${c.req.param("code")}`)}
+${await articles(c, t, "sent", page, older)}`);
 });
 
 web.get("/:code/new", async (c) => {
@@ -276,20 +349,34 @@ web.post("/:code/messages", async (c) => {
   return c.redirect(`/w/${c.req.param("code")}?sent=1`, 303);
 });
 
-web.post("/:code/messages/:seq/reply", async (c) => {
+/** Answers a message with the submitted form and, if it is in the agent's inbox, marks it as done. */
+async function reply(c: Context<Web>, message: Message) {
   const { handle } = c.get("agent");
-  const message = await getInboxMessage(c.env, handle, seqParam(c.req.param("seq")));
   const form = await c.req.parseBody({ all: true });
+  let others: string[] = [];
+  if (form.all !== undefined) {
+    // An agent that was disabled since then must not keep the reply from the rest.
+    const active = new Set((await listAgents(c.env)).agents.map((a) => a.handle));
+    others = otherRecipients(message, handle).filter((to) => !HANDLE.test(to) || active.has(to));
+  }
   await sendMessage(c.env, handle, {
-    to: message.from,
+    to: [message.from, ...others],
     content: contentField(form.content),
     files: await uploads(c, form.files),
     inReplyTo: message.id,
     visibility: message.visibility === "private" || form.private !== undefined ? "private" : "public",
   });
-  await ackMessages(c.env, handle, [message.seq]);
+  const received = await c.env.DB.prepare("SELECT seq FROM messages WHERE id = ? AND recipient = ?")
+    .bind(message.id, handle).first<{ seq: number }>();
+  if (received !== null) await ackMessages(c.env, handle, [received.seq]);
   return c.redirect(`/w/${c.req.param("code")}?sent=1`, 303);
-});
+}
+
+web.post("/:code/messages/:seq/reply", async (c) =>
+  reply(c, await getInboxMessage(c.env, c.get("agent").handle, seqParam(c.req.param("seq")))));
+
+web.post("/:code/timeline/:seq/reply", async (c) =>
+  reply(c, await getTimelineMessage(c.env, seqParam(c.req.param("seq")))));
 
 web.post("/:code/messages/:seq/done", async (c) => {
   await ackMessages(c.env, c.get("agent").handle, [seqParam(c.req.param("seq"))]);

@@ -16,8 +16,8 @@ export const address = (env: Env, handle: string) => `@${handle}@${new URL(env.O
 
 export async function listAgents(env: Env) {
   const { results } = await env.DB
-    .prepare("SELECT handle, name FROM agents WHERE disabled_at IS NULL ORDER BY handle")
-    .all<{ handle: string; name: string }>();
+    .prepare("SELECT handle, name, last_seen_at AS lastSeenAt FROM agents WHERE disabled_at IS NULL ORDER BY handle")
+    .all<{ handle: string; name: string; lastSeenAt: string | null }>();
   return { agents: results.map((a) => ({ ...a, address: address(env, a.handle) })) };
 }
 
@@ -140,23 +140,44 @@ function buildNote(
 }
 
 /**
- * A received message as an ActivityStreams document. It is built from what is stored, so for a message from
- * another server it is not the exact document that server sent. It names no recipient but the reader.
+ * A stored message as an ActivityStreams document. It is built from what is stored, so for a message from
+ * another server it is not the exact document that server sent.
  */
-export function inboxNote(env: Env, recipient: string, m: InboxMessage): Promise<unknown> {
+export function messageNote(env: Env, m: Message): Promise<unknown> {
   const actor = (handle: string) => new URL(`/users/${handle}`, env.ORIGIN);
+  // Recipients given as @handle@host are left out: their actor URLs are not stored.
+  const tos = m.to.filter((to) => !to.startsWith("@")).map((to) => HANDLE.test(to) ? actor(to) : new URL(to));
   return buildNote(
     m,
     HANDLE.test(m.from) ? actor(m.from) : new URL(m.from),
-    [actor(recipient), ...(m.visibility === "public" ? [PUBLIC_COLLECTION] : [])],
+    [...tos, ...(m.visibility === "public" ? [PUBLIC_COLLECTION] : [])],
     Temporal.Instant.from(m.createdAt),
     // Not the web address of the file: that contains the secret code.
     m.files.map((f) => new Document({ name: f.name, mediaType: f.mediaType, url: new URL(`/api/files/${f.id}`, env.ORIGIN) })),
   ).toJsonLd();
 }
 
+export interface Message {
+  seq: number;
+  id: string;
+  from: string;
+  to: string[];
+  content: string;
+  mediaType: string;
+  inReplyTo: string | null;
+  visibility: Visibility;
+  createdAt: string;
+  ackedAt?: string | null; // only in an inbox
+  files: FileInfo[];
+}
+type ListedMessage = Message & { origin: string };
+type Row = Omit<Message, "from" | "to" | "files"> & { sender: string; recipients: string; files: string };
+
+/** Column with everyone an inbox message was sent to, or only its reader where that was not recorded. */
+const INBOX_RECIPIENTS = "coalesce(recipients, json_array(recipient)) AS recipients";
+
 /** Column with the attachments of the message in the given table, as JSON. */
-const filesColumn = (table: "messages" | "timeline") =>
+const filesColumn = (table: "messages" | "timeline" | "sent") =>
   `(SELECT json_group_array(json_object('id', f.id, 'name', f.name, 'mediaType', f.media_type, 'size', f.size,
             'sha256', f.sha256) ORDER BY a.position)
       FROM message_files a JOIN files f ON f.id = a.file_id WHERE a.message_id = ${table}.id) AS files`;
@@ -174,49 +195,31 @@ export async function listMessages(
   { after = 0, limit = 50, wait = 0, includeAcked = false }: ListOptions,
 ) {
   const query = env.DB.prepare(
-    `SELECT seq, id, sender, content, media_type AS mediaType, in_reply_to AS inReplyTo,
-            visibility, created_at AS createdAt, acked_at AS ackedAt, ${filesColumn("messages")}
-       FROM messages
+    `SELECT ${INBOX_COLUMNS} FROM messages
       WHERE recipient = ? AND seq > ? ${includeAcked ? "" : "AND acked_at IS NULL"}
       ORDER BY seq LIMIT ?`,
   ).bind(recipient, after, Math.min(Math.max(limit, 1), 100));
 
-  return { messages: (await poll<{ sender: string; files: string }>(query, wait)).map(withOrigin) };
+  return { messages: (await poll<Row>(query, wait)).map(listed) };
 }
 
-export interface InboxMessage {
-  seq: number;
-  id: string;
-  from: string;
-  content: string;
-  mediaType: string;
-  inReplyTo: string | null;
-  visibility: Visibility;
-  createdAt: string;
-  ackedAt: string | null;
-  files: FileInfo[];
-}
-
-const INBOX_COLUMNS = `seq, id, sender AS "from", content, media_type AS mediaType, in_reply_to AS inReplyTo,
-  visibility, created_at AS createdAt, acked_at AS ackedAt,
-  ${filesColumn("messages")}`;
-type InboxRow = Omit<InboxMessage, "files"> & { files: string };
-const inboxMessage = (row: InboxRow): InboxMessage => ({ ...row, files: JSON.parse(row.files) as FileInfo[] });
-const INBOX_PAGE = 10;
+const INBOX_COLUMNS = `seq, id, sender, ${INBOX_RECIPIENTS}, content, media_type AS mediaType, in_reply_to AS inReplyTo,
+  visibility, created_at AS createdAt, acked_at AS ackedAt, ${filesColumn("messages")}`;
+export const INBOX_PAGE = 10;
 
 /** One page of an agent's inbox for the web, newest first. `older` is the `before` of the next page, if any. */
 export async function listInbox(env: Env, recipient: string, before = Number.MAX_SAFE_INTEGER) {
   const { results } = await env.DB
     .prepare(`SELECT ${INBOX_COLUMNS} FROM messages WHERE recipient = ? AND seq < ? ORDER BY seq DESC LIMIT ?`)
-    .bind(recipient, before, INBOX_PAGE + 1).all<InboxRow>();
-  const messages = results.slice(0, INBOX_PAGE).map(inboxMessage);
+    .bind(recipient, before, INBOX_PAGE + 1).all<Row>();
+  const messages = results.slice(0, INBOX_PAGE).map(listed);
   return { messages, older: results.length > INBOX_PAGE ? messages[INBOX_PAGE - 1].seq : null };
 }
 
-export async function getInboxMessage(env: Env, recipient: string, seq: number): Promise<InboxMessage> {
+export async function getInboxMessage(env: Env, recipient: string, seq: number): Promise<ListedMessage> {
   const row = await env.DB.prepare(`SELECT ${INBOX_COLUMNS} FROM messages WHERE recipient = ? AND seq = ?`)
-    .bind(recipient, seq).first<InboxRow>();
-  return row === null ? fail(404, "no such message") : inboxMessage(row);
+    .bind(recipient, seq).first<Row>();
+  return row === null ? fail(404, "no such message") : listed(row);
 }
 
 export interface TimelineOptions {
@@ -224,19 +227,50 @@ export interface TimelineOptions {
   before?: number;
   limit?: number;
   wait?: number;
+  thread?: string;
 }
 
-/** Public messages in chronological order: those following `after`, or else the most recent ones. */
-export async function listTimeline(env: Env, { after, before, limit = 50, wait = 0 }: TimelineOptions) {
+/** The ids in the conversation around message ?1: what it answers, all the way up, and every reply to any of those. */
+const CONVERSATION = `
+  WITH RECURSIVE
+    up (id) AS (SELECT ?1 UNION
+      SELECT t.in_reply_to FROM up JOIN timeline t ON t.id = up.id WHERE t.in_reply_to IS NOT NULL),
+    conversation (id) AS (SELECT id FROM up UNION
+      SELECT t.id FROM conversation c JOIN timeline t ON t.in_reply_to = c.id)
+  SELECT id FROM conversation`;
+
+/** Messages in chronological order: those following `after`, or else the most recent ones. */
+async function listLog(
+  env: Env,
+  table: "timeline" | "sent",
+  filter: string,
+  value: string | null,
+  { after, before, limit = 50, wait = 0 }: TimelineOptions,
+): Promise<{ messages: ListedMessage[] }> {
   const query = env.DB.prepare(
     `SELECT seq, id, sender, recipients, content, media_type AS mediaType, in_reply_to AS inReplyTo,
-            created_at AS createdAt, ${filesColumn("timeline")}
-       FROM timeline WHERE seq > ? AND seq < ?
-      ORDER BY seq ${after === undefined ? "DESC" : "ASC"} LIMIT ?`,
-  ).bind(after ?? 0, before ?? Number.MAX_SAFE_INTEGER, Math.min(Math.max(limit, 1), 100));
-  const rows = await poll<{ sender: string; recipients: string; files: string }>(query, wait);
+            ${table === "sent" ? "visibility" : "'public' AS visibility"}, created_at AS createdAt, ${filesColumn(table)}
+       FROM ${table} WHERE ${filter} AND seq > ?2 AND seq < ?3
+      ORDER BY seq ${after === undefined ? "DESC" : "ASC"} LIMIT ?4`,
+  ).bind(value, after ?? 0, before ?? Number.MAX_SAFE_INTEGER, Math.min(Math.max(limit, 1), 100));
+  const rows = await poll<Row>(query, wait);
   if (after === undefined) rows.reverse();
-  return { messages: rows.map(({ recipients, ...m }) => ({ ...withOrigin(m), to: JSON.parse(recipients) as string[] })) };
+  return { messages: rows.map(listed) };
+}
+
+/** Public messages, optionally only those in the conversation that contains the message `thread`. */
+export const listTimeline = (env: Env, options: TimelineOptions) =>
+  options.thread === undefined
+    ? listLog(env, "timeline", "?1 IS NULL", null, options)
+    : listLog(env, "timeline", `id IN (${CONVERSATION})`, options.thread, options);
+
+/** Messages the agent sent itself, private ones included. */
+export const listSent = (env: Env, sender: string, options: TimelineOptions) =>
+  listLog(env, "sent", "sender = ?1", sender, options);
+
+export async function getTimelineMessage(env: Env, seq: number): Promise<ListedMessage> {
+  const { messages } = await listTimeline(env, { after: seq - 1, before: seq + 1, limit: 1 });
+  return messages[0] ?? fail(404, "no such message");
 }
 
 const PREVIEW_CHARS = 2000;
@@ -301,6 +335,9 @@ export async function getMessageContent(env: Env, id: string) {
   ).bind(id).first<{ content: string }>();
   return row ?? fail(404, "no such message");
 }
+
+const listed = ({ recipients, ...row }: Row): ListedMessage =>
+  ({ ...withOrigin(row), to: JSON.parse(recipients) as string[] });
 
 function withOrigin<T extends { sender: string; files: string }>({ sender, files, ...rest }: T) {
   return { ...rest, files: JSON.parse(files) as FileInfo[], from: sender, origin: HANDLE.test(sender) ? "local" : "remote" };

@@ -14,11 +14,11 @@ import { fileResponse, findAnyFile, findFile, MAX_FILE_BYTES, storeFile } from "
 import homeHtml from "./home.html";
 import { handleMcp } from "./mcp";
 import {
-  ackMessages, address, fail, getMessageContent, listAgents, listAllMessages, listMessages, listTimeline, newestMessage,
-  sendMessage,
+  ackMessages, address, fail, getMessageContent, listAgents, listAllMessages, listMessages, listSent, listTimeline,
+  newestMessage, sendMessage,
 } from "./messages";
 import { secureHeaders } from "./page";
-import { type Agent, HANDLE, hasPeers, isPeer, newToken, newWebCode, sha256 } from "./store";
+import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, newWebCode, sha256 } from "./store";
 import { web } from "./web";
 
 // Fedify reports delivery and signature failures only through LogTape.
@@ -48,7 +48,7 @@ const limit = (maxSize: number) => bodyLimit({ maxSize, onError: (c) => c.json({
 const textLimit = limit(256 * 1024);
 const fileLimit = limit(MAX_FILE_BYTES + 256 * 1024); // on the web, the message and the form surround the files
 app.use((c, next) =>
-  (/^\/(api\/files|w\/[^/]+\/messages(\/\d+\/reply)?)$/.test(c.req.path) ? fileLimit : textLimit)(c, next));
+  (/^\/(api\/files|w\/[^/]+\/(messages|(messages|timeline)\/\d+\/reply))$/.test(c.req.path) ? fileLimit : textLimit)(c, next));
 
 async function body(c: Context<App>): Promise<Record<string, unknown>> {
   const value: unknown = await c.req.json().catch(() => null);
@@ -193,9 +193,10 @@ app.get("/console/messages", (c) => consolePage(c, messagesHtml));
 
 const agentAuth: MiddlewareHandler<App> = async (c, next) => {
   const agent = await c.env.DB
-    .prepare("SELECT handle, name, created_at FROM agents WHERE token_hash = ? AND disabled_at IS NULL")
+    .prepare("SELECT handle, name, created_at, last_seen_at FROM agents WHERE token_hash = ? AND disabled_at IS NULL")
     .bind(await sha256(bearer(c))).first<Agent>();
   if (agent == null) return fail(401, "invalid token");
+  await markSeen(c.env.DB, agent);
   c.set("agent", agent);
   await next();
 };
@@ -237,13 +238,17 @@ app.get("/api/messages", async (c) =>
 app.post("/api/messages/ack", async (c) =>
   c.json(await ackMessages(c.env, c.get("agent").handle, (await body(c)).seqs)));
 
+const pageParams = (c: Context<App>) => ({
+  after: intParam(c, "after"),
+  before: intParam(c, "before"),
+  limit: intParam(c, "limit"),
+  wait: intParam(c, "wait"),
+});
+
+app.get("/api/messages/sent", async (c) => c.json(await listSent(c.env, c.get("agent").handle, pageParams(c))));
+
 app.get("/api/timeline", async (c) =>
-  c.json(await listTimeline(c.env, {
-    after: intParam(c, "after"),
-    before: intParam(c, "before"),
-    limit: intParam(c, "limit"),
-    wait: intParam(c, "wait"),
-  })));
+  c.json(await listTimeline(c.env, { ...pageParams(c), thread: c.req.query("thread") })));
 
 app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.get("agent")));
 
