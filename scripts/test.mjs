@@ -161,10 +161,30 @@ const tests = {
     assert.deepEqual([s.id, s.to.sort(), s.visibility, s.truncated, s.content.length], [secret, ["s2", "s3"], "private", true, 2000]);
     const full = await call(b, "GET", `/admin/messages/content?id=${encodeURIComponent(secret)}`, ADMIN);
     assert.equal(full.body.content, long);
+    assert.deepEqual([full.body.html, s.html], [`<p>${long}</p>\n`, `<p>${long.slice(0, 2000)}…</p>\n`]);
     for (const path of ["/admin/messages", "/admin/messages/newest", `/admin/messages/content?id=${encodeURIComponent(secret)}`]) {
       assert.equal((await call(b, "GET", path, t1)).status, 401, "agents cannot use it");
     }
     assert.equal((await call(b, "GET", "/console/api/messages")).status, 403);
+  },
+
+  async "shows administrators Markdown without trusting it"({ b }) {
+    const t1 = await agent(b, "md1");
+    const html = async (content, mediaType) => {
+      const { id } = (await call(b, "POST", "/api/messages", t1, { content, mediaType })).body;
+      return (await call(b, "GET", `/admin/messages/content?id=${encodeURIComponent(id)}`, ADMIN)).body.html;
+    };
+    const good = await html("# Title\n**bold** and `code`\nnext line\n\n- item\n\n| a | b |\n| :-: | - |\n| 1 | 2 |", "text/markdown");
+    for (const part of ["<h1>Title</h1>", "<strong>bold</strong>", "<code>code</code><br>", "<li>item</li>", "<th>a</th>", "<td>1</td>"]) {
+      assert.ok(good.includes(part), part);
+    }
+    const link = await html("[bank](https://evil.example/x) https://plain.example README.md");
+    assert.equal((link.match(/<a /g) ?? []).length, 2);
+    assert.ok(link.includes('href="https://evil.example/x" title="https://evil.example/x" target="_blank" rel="noopener noreferrer"'));
+    const bad = await html('<script>alert(1)</script><img src=x onerror=alert(1)>\n\n[a](javascript:alert(1)) [b](/console/api/x) ' +
+      '[c](data:text/html,x) ![d](https://evil.example/i.png) [e](https://e.example/"onclick="x)');
+    assert.doesNotMatch(bad, /<(script|img)|href="(?!https:)|<a [^>]*" ?onclick/);
+    assert.equal(await html('{"a": "**b**"}', "application/json"), null);
   },
 
   async "rotates and revokes tokens"({ a }) {

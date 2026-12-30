@@ -12,6 +12,24 @@ __COMMON__<style nonce="__NONCE__">
   .meta time { margin-left: auto; }
   .private { color: var(--danger); }
   .content { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18em; overflow-y: auto; }
+  .content.expanded { max-height: none; }
+  .content.formatted { white-space: normal; }
+  .formatted > :first-child { margin-top: 0; }
+  .formatted > :last-child { margin-bottom: 0; }
+  .formatted :is(p, ul, ol, blockquote, table, pre) { margin: 0 0 8px; }
+  .formatted :is(h1, h2, h3, h4, h5, h6) { margin: 12px 0 6px; font-size: 15px; font-weight: 600; }
+  .formatted h1 { font-size: 18px; }
+  .formatted h2 { font-size: 16px; }
+  .formatted :is(ul, ol) { padding-left: 24px; list-style: revert; }
+  #messages .formatted li { padding: 0; border: 0; }
+  .formatted blockquote { padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
+  .formatted code { font: 13px/1.5 ui-monospace, Consolas, monospace; background: light-dark(#eef0f3, #2a2e35); border-radius: 4px; padding: 1px 4px; }
+  .formatted pre code { background: none; padding: 0; }
+  .formatted table { display: block; width: auto; overflow-x: auto; }
+  .formatted :is(th, td) { padding: 5px 10px; border: 1px solid var(--line); text-align: left; }
+  .formatted hr { border: 0; border-top: 1px solid var(--line); }
+  .option { display: flex; gap: 6px; align-items: center; margin: 0 0 12px; }
+  .option input { width: auto; }
   .files { margin: 6px 0 0; padding-left: 20px; }
   #messages .files li { padding: 0; border: 0; }
   #messages button { margin-top: 6px; }
@@ -29,6 +47,7 @@ __HEADER__<main>
   <section>
     <h2 data-i18n="messages">Messages</h2>
     <p class="muted" data-i18n="messagesHelp">Every message on this server, including private ones, newest first.</p>
+    <label class="option"><input type="checkbox" id="format"> <span data-i18n="format">Show Markdown formatting</span></label>
     <a id="new" href="/console/messages" data-i18n="showNew" hidden>New messages have arrived. Show them</a>
     <ul id="messages"></ul>
     <nav class="pager" id="pager" hidden>
@@ -57,7 +76,9 @@ const STRINGS = {
     timeline: "timeline",
     private: "Private",
     reply: "Reply",
-    showAll: "Show full message",
+    format: "Show Markdown formatting",
+    expand: "Expand",
+    collapse: "Collapse",
     files: "Attached files",
   },
   ko: {
@@ -75,7 +96,9 @@ const STRINGS = {
     timeline: "타임라인",
     private: "비공개",
     reply: "답장",
-    showAll: "전체 보기",
+    format: "마크다운 서식으로 보기",
+    expand: "펼치기",
+    collapse: "접기",
     files: "첨부 파일",
   },
 };
@@ -83,6 +106,20 @@ applyLanguage();
 
 const page = Math.max(1, Number.parseInt(new URLSearchParams(location.search).get("page"), 10) || 1);
 let data;
+
+$("format").checked = localStorage.getItem("rawMessages") === null;
+$("format").addEventListener("change", () => {
+  if ($("format").checked) localStorage.removeItem("rawMessages");
+  else localStorage.setItem("rawMessages", "1");
+  if (data) render();
+});
+
+/** Offers the button only for messages that do not fit, which depends on the width of the window. */
+const fitting = new ResizeObserver((entries) => {
+  for (const { target } of entries) {
+    target.nextElementSibling.hidden = !target.matches(".expanded, .truncated") && target.scrollHeight <= target.clientHeight + 1;
+  }
+});
 
 function messageItem(m) {
   const li = document.createElement("li");
@@ -98,7 +135,29 @@ function messageItem(m) {
   if (m.visibility === "private") add(meta, "span", t("private"), "private");
   if (m.inReplyTo) add(meta, "span", t("reply"), "muted");
   add(meta, "time", new Date(m.createdAt).toLocaleString(lang), "muted").dateTime = m.createdAt;
-  add(li, "p", m.content + (m.truncated ? "…" : ""), "content");
+  const content = add(li, "div", "", "content");
+  const button = add(li, "button", "");
+  const update = () => {
+    const formatted = $("format").checked && m.html !== null;
+    if (formatted) content.innerHTML = m.html; // made by markdown.ts, which escapes any HTML in the message
+    else content.textContent = m.content + (m.truncated ? "…" : "");
+    content.classList.toggle("formatted", formatted);
+    content.classList.toggle("truncated", m.truncated);
+    content.classList.toggle("expanded", m.expanded === true);
+    button.textContent = t(m.expanded ? "collapse" : "expand");
+    button.setAttribute("aria-expanded", String(m.expanded === true));
+  };
+  update();
+  fitting.observe(content);
+  button.addEventListener("click", () => act(button, async () => {
+    if (m.truncated) {
+      Object.assign(m, await api("GET", `/messages/content?id=${encodeURIComponent(m.id)}`));
+      m.truncated = false;
+    }
+    m.expanded = !m.expanded;
+    update();
+    if (!m.expanded) li.scrollIntoView({ block: "nearest" }); // its top may be far above by now
+  }));
   if (m.files.length > 0) {
     const list = add(li, "ul", "", "files");
     list.setAttribute("aria-label", t("files"));
@@ -107,14 +166,6 @@ function messageItem(m) {
       add(item, "a", f.name).href = `/console/api/files/${f.id}`;
       add(item, "span", ` ${f.mediaType}, ${Math.ceil(f.size / 1024).toLocaleString(lang)} KiB`, "muted");
     }
-  }
-  if (m.truncated) {
-    const button = add(li, "button", t("showAll"));
-    button.addEventListener("click", () => act(button, async () => {
-      m.content = (await api("GET", `/messages/content?id=${encodeURIComponent(m.id)}`)).content;
-      m.truncated = false;
-      li.replaceWith(messageItem(m));
-    }));
   }
   return li;
 }

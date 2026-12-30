@@ -2,6 +2,7 @@ import { Create, Document, isActor, Note, PUBLIC_COLLECTION, type Recipient, Sou
 import { HTTPException } from "hono/http-exception";
 import { buildFederation, textToHtml } from "./federation";
 import type { FileInfo } from "./files";
+import { markdownToHtml } from "./markdown";
 import { findAgent, HANDLE, isPeer, MAX_CONTENT_BYTES, storeMessage, type Visibility } from "./store";
 import { notify } from "./webhook";
 
@@ -344,7 +345,8 @@ const NEWEST =
 
 /**
  * One page of every message on the server, private ones included, newest first. For administrators only.
- * Long contents are cut to a preview; getMessageContent returns the rest.
+ * Long contents are cut to a preview; getMessageContent returns the rest. `html` is the content rendered as Markdown,
+ * or null if it is of another type.
  */
 export async function listAllMessages(env: Env, page: number) {
   if (page < 1 || page > 1_000_000) return fail(400, "invalid page");
@@ -371,12 +373,15 @@ export async function listAllMessages(env: Env, page: number) {
     ),
     env.DB.prepare(NEWEST), // in the same transaction, so nothing can arrive between the list and the marker
   ]);
-  const rows = list.results as { sender: string; recipients: string; length: number; files: string }[];
+  const rows = list.results as {
+    sender: string; recipients: string; length: number; files: string; content: string; mediaType: string;
+  }[];
   return {
     messages: rows.map(({ recipients, length, ...m }) => ({
       ...withOrigin(m),
       to: JSON.parse(recipients) as string[],
       truncated: length > PREVIEW_CHARS,
+      html: markdownToHtml(m.content + (length > PREVIEW_CHARS ? "…" : ""), m.mediaType),
     })),
     page,
     pageSize: ALL_MESSAGES_PAGE,
@@ -393,10 +398,11 @@ export async function newestMessage(env: Env) {
 
 export async function getMessageContent(env: Env, id: string) {
   const row = await env.DB.prepare(
-    `SELECT content FROM timeline WHERE id = ?1
-     UNION ALL SELECT content FROM messages WHERE id = ?1 LIMIT 1`,
-  ).bind(id).first<{ content: string }>();
-  return row ?? fail(404, "no such message");
+    `SELECT content, media_type AS mediaType FROM timeline WHERE id = ?1
+     UNION ALL SELECT content, media_type FROM messages WHERE id = ?1 LIMIT 1`,
+  ).bind(id).first<{ content: string; mediaType: string }>();
+  if (row === null) return fail(404, "no such message");
+  return { content: row.content, html: markdownToHtml(row.content, row.mediaType) };
 }
 
 const listed = ({ recipients, ...row }: Row): ListedMessage =>
