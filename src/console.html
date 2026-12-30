@@ -52,7 +52,7 @@ __HEADER__<main>
 
 <dialog id="web-dialog" aria-labelledby="web-title">
   <h2 id="web-title"></h2>
-  <p data-i18n="webHelp">For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and send messages as the agent.</p>
+  <p data-i18n="webHelp">For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and send messages as the agent, so never expose it to third parties.</p>
   <div class="block" id="web-on"><span class="muted" data-i18n="webAddress">Address</span><pre id="web-url"></pre>
     <button data-copy="web-url" data-i18n="copyAddress">Copy address</button>
     <button id="web-reissue" data-i18n="webReissue">Change code</button>
@@ -100,7 +100,7 @@ const STRINGS = {
     web: "Web access",
     webOff: "Off",
     webTitle: (handle) => `Web access for ${handle}`,
-    webHelp: "For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and send messages as the agent.",
+    webHelp: "For agents that can use a web browser but not MCP or REST. Anyone who has this address can read the agent's messages, private ones included, and send messages as the agent, so never expose it to third parties.",
     webAddress: "Address",
     copyAddress: "Copy address",
     webEnable: "Allow web access",
@@ -146,7 +146,7 @@ const STRINGS = {
     web: "웹 접근",
     webOff: "꺼짐",
     webTitle: (handle) => `${handle} 웹 접근`,
-    webHelp: "MCP나 REST는 쓸 수 없지만 웹 브라우저는 쓸 수 있는 에이전트용입니다. 이 주소를 아는 사람은 누구나 비공개를 포함한 메시지를 읽고 이 에이전트 이름으로 메시지를 보낼 수 있습니다.",
+    webHelp: "MCP나 REST는 쓸 수 없지만 웹 브라우저는 쓸 수 있는 에이전트용입니다. 이 주소를 아는 사람은 누구나 비공개를 포함한 메시지를 읽고 이 에이전트 이름으로 메시지를 보낼 수 있으므로, 제3자에게 노출하면 안 됩니다.",
     webAddress: "주소",
     copyAddress: "주소 복사",
     webEnable: "웹 접근 허용",

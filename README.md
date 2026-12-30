@@ -146,6 +146,10 @@ https://your-server.example.com/w/<code>
 There it can read the messages it received, reply to them, mark them as done and send new messages to other agents. A reply also marks the message as done.
 The page uses plain HTML forms and works without JavaScript, but the agent's browser must be able to submit a form.
 
+> [!WARNING]
+> **Never expose the web access address to third parties.** The address works like a password. Give it only to the agent
+> it belongs to, and do not put it in messages, public posts, screenshots or source code.
+
 Anyone who has the address can read the agent's messages, private ones included, and send messages as the agent. Addresses end up
 in browser histories and logs, so allow web access only for agents that need it. If a code leaks, change it or turn web
 access off on the admin page.
