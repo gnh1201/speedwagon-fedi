@@ -187,6 +187,134 @@ const tests = {
     assert.equal(await html('{"a": "**b**"}', "application/json"), null);
   },
 
+  async "connects Gemini over OAuth"({ a }) {
+    const token = await agent(a, "oa1");
+    const redirect = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1-test";
+    const post = (path, form, headers = {}) =>
+      fetch(a.base + path, { method: "POST", redirect: "manual", headers, body: new URLSearchParams(form) });
+    const register = (body) => call(a, "POST", "/oauth/register", undefined, body);
+
+    // The whole flow as an MCP client goes through it: discovery, registration, approval, tokens.
+    let approval, tokens, client, verifier;
+    const authProvider = {
+      redirectUrl: redirect,
+      clientMetadata: { client_name: "<b>Google</b>", redirect_uris: [redirect] },
+      state: () => "st&te",
+      clientInformation: () => client,
+      saveClientInformation: (x) => { client = x; },
+      tokens: () => tokens,
+      saveTokens: (x) => { tokens = x; },
+      redirectToAuthorization: (url) => { approval = url; },
+      saveCodeVerifier: (x) => { verifier = x; },
+      codeVerifier: () => verifier,
+    };
+    const transport = () => new StreamableHTTPClientTransport(new URL(`${a.base}/mcp`), { authProvider });
+    const first = transport();
+    await assert.rejects(new Client({ name: "t", version: "1" }).connect(first));
+    assert.equal(approval.origin + approval.pathname, `${a.base}/oauth/authorize`);
+    const path = approval.pathname + approval.search;
+    const page = await fetch(approval);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("Content-Security-Policy"), /form-action 'self' https:;.*frame-ancestors 'none'/);
+    const html = await page.text();
+    assert.ok(html.includes("&lt;b&gt;Google&lt;/b&gt;") && !html.includes("<b>Google"));
+    const wrong = await post(path, { username: "oa1", password: "swf_wrong" });
+    assert.deepEqual([wrong.status, wrong.headers.get("Location")], [401, null]);
+    assert.equal((await post(path, { username: "oa1", password: token }, { Origin: "https://evil.example" })).status, 403);
+    const back = async (p, form) => {
+      const res = await (form ? post(p, form) : fetch(a.base + p, { redirect: "manual" }));
+      assert.equal(res.status, 303);
+      const url = new URL(res.headers.get("Location"));
+      assert.equal(url.origin + url.pathname, redirect);
+      return url.searchParams;
+    };
+    assert.equal((await back(path, { deny: "1" })).get("error"), "access_denied");
+    const params = await back(path, { username: "@OA1", password: token });
+    assert.equal(params.get("state"), "st&te");
+    await first.finishAuth(params);
+    const whoami = async () => {
+      const mcp = new Client({ name: "t", version: "1" });
+      await mcp.connect(transport());
+      const { content } = await mcp.callTool({ name: "whoami", arguments: {} });
+      await mcp.close();
+      return content[0].text;
+    };
+    assert.match(await whoami(), /oa1/);
+    assert.equal((await call(a, "GET", "/api/me", tokens.access_token)).status, 401, "only for MCP");
+    for (const secret of [tokens.refresh_token, params.get("code")]) {
+      assert.equal((await call(a, "POST", "/mcp", secret, {})).status, 401);
+    }
+
+    // An expired access token is renewed, and the refresh token stays the same.
+    const [oldAccess, refresh] = [tokens.access_token, tokens.refresh_token];
+    tokens = { ...tokens, access_token: "swo_expired" };
+    assert.match(await whoami(), /oa1/);
+    assert.notEqual(tokens.access_token, oldAccess);
+    assert.equal(tokens.refresh_token, refresh);
+
+    // Requests that must not work.
+    const auth = { client_id: client.client_id, client_secret: client.client_secret };
+    const exchange = async (form, headers) => {
+      const res = await post("/oauth/token", form, headers);
+      return [res.status, (await res.json()).error];
+    };
+    const redeem = { grant_type: "authorization_code", redirect_uri: redirect, code_verifier: verifier };
+    assert.deepEqual(await exchange({ ...auth, ...redeem, code: params.get("code") }), [400, "invalid_grant"], "code used twice");
+    const code = (await back(path, { username: "oa1", password: token })).get("code");
+    const other = (await register({ redirect_uris: [redirect], token_endpoint_auth_method: "none" })).body;
+    assert.equal(other.client_secret, undefined);
+    for (const [change, expected] of [[{ code_verifier: "x" }, [400, "invalid_grant"]], [{ code_verifier: "" }, [400, "invalid_grant"]],
+      [{ redirect_uri: `${redirect}2` }, [400, "invalid_grant"]], [{ client_secret: "x" }, [401, "invalid_client"]],
+      [{ client_secret: "" }, [401, "invalid_client"]], [{ client_id: other.client_id }, [400, "invalid_grant"]],
+      [{ grant_type: "password" }, [400, "unsupported_grant_type"]]]) {
+      assert.deepEqual(await exchange({ ...auth, ...redeem, code, ...change }), expected, JSON.stringify(change));
+    }
+    const twice = await Promise.all([1, 2].map(() => exchange({ ...redeem, code },
+      { Authorization: `Basic ${btoa(`${auth.client_id}:${auth.client_secret}`)}` })));
+    assert.deepEqual(twice.map(([status]) => status).sort(), [200, 400]);
+    for (const uri of ["https://evil.example/r/x", "http://oauth-redirect.googleusercontent.com/r/x", "https://oauth-redirect.googleusercontent.com/x",
+      "https://oauth-redirect.googleusercontent.com/r/../x", "https://oauth-redirect.googleusercontent.com.evil.example/r/x", 1]) {
+      assert.equal((await register({ redirect_uris: [redirect, uri] })).body.error, "invalid_redirect_uri", String(uri));
+    }
+    for (const body of [{}, { redirect_uris: [] }]) assert.equal((await register(body)).status, 400);
+    const change = (changes) => {
+      const url = new URL(approval);
+      for (const [key, value] of Object.entries(changes)) url.searchParams.set(key, value);
+      return url.pathname + url.search;
+    };
+    for (const changes of [{ client_id: "x" }, { redirect_uri: `${redirect}2` }, { redirect_uri: "https://evil.example/" }]) {
+      const res = await fetch(a.base + change(changes), { redirect: "manual" });
+      assert.deepEqual([res.status, res.headers.get("Location")], [400, null]);
+    }
+    for (const [changes, error] of [[{ code_challenge: "" }, "invalid_request"], [{ code_challenge_method: "plain" }, "invalid_request"],
+      [{ response_type: "token" }, "unsupported_response_type"], [{ resource: "https://evil.example/mcp" }, "invalid_target"]]) {
+      assert.equal((await back(change(changes))).get("error"), error);
+    }
+
+    // Ending the connection: by the app, or by reissuing the agent's token.
+    const mcpStatus = async (t) => (await call(a, "POST", "/mcp", t, {})).status;
+    const connect = async () => {
+      const fresh = (await back(path, { username: "oa1", password: token })).get("code");
+      return (await post("/oauth/token", { ...auth, ...redeem, code: fresh })).json();
+    };
+    const [byRefresh, byAccess] = [await connect(), await connect()];
+    await post("/oauth/revoke", { client_id: other.client_id, token: byRefresh.refresh_token });
+    assert.notEqual(await mcpStatus(byRefresh.access_token), 401, "another client cannot revoke it");
+    assert.equal((await post("/oauth/revoke", { ...auth, token: byRefresh.refresh_token })).status, 200);
+    assert.equal((await post("/oauth/revoke", { ...auth, token: byAccess.access_token })).status, 200);
+    for (const t of [byRefresh, byAccess]) {
+      assert.equal(await mcpStatus(t.access_token), 401);
+      assert.deepEqual(await exchange({ ...auth, grant_type: "refresh_token", refresh_token: t.refresh_token }), [400, "invalid_grant"]);
+    }
+    assert.notEqual(await mcpStatus(tokens.access_token), 401, "other connections stay");
+    const pending = (await back(path, { username: "oa1", password: token })).get("code");
+    const renewed = (await call(a, "POST", "/admin/agents/oa1/token", ADMIN)).body.token;
+    assert.equal(await mcpStatus(tokens.access_token), 401);
+    assert.deepEqual(await exchange({ ...auth, grant_type: "refresh_token", refresh_token: refresh }), [400, "invalid_grant"]);
+    assert.deepEqual(await exchange({ ...auth, ...redeem, code: pending }), [400, "invalid_grant"]);
+    assert.notEqual(await mcpStatus(renewed), 401, "the agent's own token still works");
+  },
+
   async "rotates and revokes tokens"({ a }) {
     const old = await agent(a, "rot");
     const { body: { token } } = await call(a, "POST", "/admin/agents/rot/token", ADMIN);

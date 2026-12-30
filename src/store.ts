@@ -27,8 +27,8 @@ export async function sha256(input: string | ArrayBuffer | Uint8Array<ArrayBuffe
 }
 
 /** 256-bit random token. High entropy, so a plain SHA-256 is a sufficient stored hash. */
-export function newToken(): string {
-  return "swf_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+export function newToken(prefix = "swf_"): string {
+  return prefix + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 }
 
 export function findAgent(db: D1Database, handle: string): Promise<Agent | null> {

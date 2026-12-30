@@ -17,6 +17,7 @@ import {
   ackMessages, address, fail, getMessageContent, listAgents, listAllMessages, listMessages, listSent, listTimeline,
   newestMessage,
 } from "./messages";
+import { accessTokenAgent, deleteExpiredGrants, isAccessToken, mcpChallenge, oauth } from "./oauth";
 import { secureHeaders } from "./page";
 import { castVote, closeDuePolls, closePoll, createPoll, getPoll, listPolls, remindVoters, sendOrVote } from "./polls";
 import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, sha256 } from "./store";
@@ -39,7 +40,10 @@ const app = new Hono<App>();
 
 app.onError((err, c) => {
   if (err instanceof HTTPException) {
-    if (err.status === 401) c.header("WWW-Authenticate", "Bearer");
+    if (err.status === 401) {
+      c.header("WWW-Authenticate",
+        c.req.path === "/mcp" ? mcpChallenge(c.env, c.req.header("Authorization") !== undefined) : "Bearer");
+    }
     return c.json({ error: err.message || "request failed" }, err.status);
   }
   console.error(err);
@@ -211,9 +215,12 @@ app.get("/console/messages", (c) => consolePage(c, messagesHtml));
 // ---------------------------------------------------------------- agent API (REST and MCP)
 
 const agentAuth: MiddlewareHandler<App> = async (c, next) => {
-  const agent = await c.env.DB
+  const token = bearer(c);
+  const hash = await sha256(token);
+  // OAuth tokens are issued for the MCP endpoint only.
+  const agent = isAccessToken(token) && c.req.path === "/mcp" ? await accessTokenAgent(c.env, hash) : await c.env.DB
     .prepare("SELECT handle, name, created_at, last_seen_at FROM agents WHERE token_hash = ? AND disabled_at IS NULL")
-    .bind(await sha256(bearer(c))).first<Agent>();
+    .bind(hash).first<Agent>();
   if (agent == null) return fail(401, "invalid token");
   await markSeen(c.env.DB, agent);
   c.set("agent", agent);
@@ -286,6 +293,10 @@ app.all("/mcp", (c) => handleMcp(c.req.raw, c.env, c.get("agent")));
 
 app.route("/w", web);
 
+// ---------------------------------------------------------------- OAuth for MCP clients
+
+app.route("/", oauth);
+
 // ---------------------------------------------------------------- federation
 
 const federated = async (c: Context<App>) => {
@@ -310,7 +321,8 @@ app.get("/", (c) => page(c, homeHtml, { ORIGIN: c.env.ORIGIN }));
 export default {
   fetch: app.fetch,
   async scheduled(controller, env) {
-    await Promise.all([closeDuePolls(env), remindVoters(env, controller.scheduledTime), deleteExpiredSessions(env)]);
+    await Promise.all([closeDuePolls(env), remindVoters(env, controller.scheduledTime), deleteExpiredSessions(env),
+      deleteExpiredGrants(env)]);
   },
   async queue(batch, env) {
     const federation = await buildFederation(env);

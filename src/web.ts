@@ -181,15 +181,16 @@ type Strings = typeof STRINGS.en;
 type Lang = keyof typeof STRINGS;
 
 /** The first language in the browser's preference list that we support, or English. */
-function language(c: Context): Lang {
+export function language(c: Context): Lang {
   return (c.req.header("Accept-Language") ?? "").split(",").map((tag) => tag.trim().toLowerCase().split(/[-;]/)[0])
     .find((tag): tag is Lang => Object.hasOwn(STRINGS, tag)) ?? "en";
 }
 
-type Html = ReturnType<typeof html>;
+export type Html = ReturnType<typeof html>;
 
-function render(c: Context<Web>, title: string, content: Html, status: 200 | HTTPException["status"] = 200) {
-  const nonce = secureHeaders(c, "'self'");
+export function render(c: Context<Web>, title: string, content: Html, status: 200 | HTTPException["status"] = 200,
+  formAction: "'self'" | "'self' https:" = "'self'") {
+  const nonce = secureHeaders(c, formAction);
   c.header("Referrer-Policy", "same-origin"); // with no-referrer, forms would send "Origin: null"
   c.header("Cache-Control", "no-store");
   c.header("X-Robots-Tag", "noindex, nofollow");
@@ -297,7 +298,7 @@ function newestFirst(messages: Message[]) {
 }
 
 /** Whoever holds an IPv6 address usually holds its whole /64, so that is what gets limited. */
-function clientNetwork(c: Context): string {
+export function clientNetwork(c: Context): string {
   const ip = c.req.header("CF-Connecting-IP") ?? "unknown";
   if (!ip.includes(":")) return ip;
   const [head, tail] = ip.split("::");
