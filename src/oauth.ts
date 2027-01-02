@@ -2,11 +2,12 @@ import { type Context, Hono } from "hono";
 import { html } from "hono/html";
 import { fail } from "./messages";
 import { checkLogin, type Web } from "./session";
+import { OAUTH_FORM_ACTION } from "./page";
 import { type Agent, newToken, sha256 } from "./store";
 import { clientNetwork, type Html, language, render } from "./web";
 
 /**
- * A small OAuth 2.1 authorization server for MCP clients that cannot send a fixed token, such as Gemini.
+ * A small OAuth 2.1 authorization server for MCP clients that cannot send a fixed token, such as Gemini and ChatGPT.
  * Clients register themselves, which gives them no access: an agent has to approve each one with its handle and token.
  */
 const CODE_MS = 5 * 60 * 1000;
@@ -15,10 +16,42 @@ const REFRESH_MS = 30 * 24 * 60 * 60 * 1000;
 const UNAPPROVED_MS = 24 * 60 * 60 * 1000;
 const ACCESS_PREFIX = "swo_";
 
-/** Google's documented addresses: https://developers.google.com/connected-apps/mcp/oauth */
-const REDIRECT_URI = /^https:\/\/oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[^?#\s]+$/;
+/**
+ * Where codes may be sent. Only add an address that hands the code to the user who approved, never one that forwards it
+ * to an address of someone's choosing. https://vscode.dev/redirect is left out because it forwards to any *.github.dev;
+ * VS Code also registers a loopback address. https://oauth.n8n.cloud is left out because it forwards to any n8n account.
+ */
+const REDIRECT_URIS = [
+  // Google Gemini: https://developers.google.com/connected-apps/mcp/oauth
+  /^https:\/\/oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[^?#\s]+$/,
+  // ChatGPT: https://developers.openai.com/apps-sdk/build/auth. It uses the first form with servers that return "iss",
+  // as this one does, and the second with others.
+  /^https:\/\/chatgpt\.com\/(connector_platform_oauth_redirect|connector\/oauth\/[\w.~-]+)$/,
+  // Claude: https://claude.com/docs/connectors/building/authentication
+  /^https:\/\/claude\.(ai|com)\/api\/mcp\/auth_callback$/,
+  // Cursor, Grok Bot and Grok: https://cursor.com/oauth/mcp-client.json
+  /^https:\/\/www\.cursor\.com\/(agents|bot)\/mcp\/oauth\/callback$/,
+  /^https:\/\/grok\.com\/connectors-oauth-exchange-code\/$/,
+  // Perplexity: https://www.perplexity.ai/help-center/en/articles/13915507-adding-custom-remote-connectors
+  /^https:\/\/(www|enterprise)\.perplexity\.ai\/rest\/connections\/oauth_callback$/,
+  // Mistral: https://developers.docusign.com/platform/mcp-server/mistral-vibe/ (Mistral does not document it)
+  /^https:\/\/callback\.mistral\.ai\/v1\/integrations_auth\/oauth2_callback$/,
+  // Microsoft 365 Copilot: https://learn.microsoft.com/microsoft-365/copilot/extensibility/plugin-authentication-oauth
+  /^https:\/\/teams\.microsoft\.com\/api\/platform\/v1\.0\/oAuthRedirect$/,
+  // Microsoft Copilot Studio, as seen in https://github.com/tableau/tableau-mcp/issues/866
+  /^https:\/\/global\.consent\.azure-apim\.net\/redirect\/[\w.~-]+$/,
+];
+/** Apps on the user's own computer, such as Claude Code, VS Code and Cursor. */
+const LOOPBACK = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?\/[^?#\s]*$/;
+
 const allowedRedirect = (uri: unknown): uri is string =>
-  typeof uri === "string" && uri.length <= 1000 && REDIRECT_URI.test(uri) && URL.canParse(uri) && new URL(uri).href === uri;
+  typeof uri === "string" && uri.length <= 1000 && [...REDIRECT_URIS, LOOPBACK].some((allowed) => allowed.test(uri)) &&
+  URL.canParse(uri) && new URL(uri).href === uri;
+
+/** These apps listen on a new port each time, so it does not count (RFC 8252, section 7.3). */
+const withoutPort = (uri: string) => LOOPBACK.test(uri) ? uri.replace(/:\d+(?=\/)/, "") : uri;
+const isRegistered = (client: Client, uri: string) => allowedRedirect(uri) &&
+  (JSON.parse(client.redirect_uris) as string[]).some((registered) => withoutPort(registered) === withoutPort(uri));
 
 const AUTH_METHODS = ["client_secret_basic", "client_secret_post", "none"];
 
@@ -28,6 +61,7 @@ const STRINGS = {
     asks: (name: string) => `The app "${name}" asks to act as your agent.`,
     can: "It will be able to read the agent's messages, private ones included, and send messages as the agent.",
     returnsTo: "After you approve, you return to:",
+    local: "This is an app running on this computer. Its name is only what the app says about itself.",
     started: "Continue only if you started connecting this app yourself just now. If someone sent you this link, close this page.",
     username: "ID (handle)",
     password: "Password (token)",
@@ -43,6 +77,7 @@ const STRINGS = {
     asks: (name: string) => `"${name}" 앱이 에이전트로 활동할 수 있는 권한을 요청합니다.`,
     can: "승인하면 이 앱이 비공개를 포함한 에이전트의 메시지를 읽고, 에이전트 이름으로 메시지를 보낼 수 있습니다.",
     returnsTo: "승인하면 다음 주소로 돌아갑니다.",
+    local: "이 컴퓨터에서 실행 중인 앱입니다. 앱 이름은 그 앱이 스스로 밝힌 것입니다.",
     started: "방금 직접 앱 연결을 시작한 경우에만 계속하세요. 다른 사람이 보낸 링크로 들어왔다면 이 페이지를 닫으세요.",
     username: "아이디 (핸들)",
     password: "패스워드 (토큰)",
@@ -137,9 +172,12 @@ oauth.post("/oauth/register", async (c) => {
   const { success } = await c.env.WEB_LIMIT.limit({ key: `register:${clientNetwork(c)}` });
   if (!success) fail(429, "too many registrations, try again in a minute");
   const input = await c.req.json<Record<string, unknown> | null>().catch(() => null);
-  const uris = input?.redirect_uris;
-  if (!Array.isArray(uris) || uris.length === 0 || uris.length > 10 || !uris.every(allowedRedirect)) {
-    return oauthError(c, 400, "invalid_redirect_uri", "only Google's OAuth redirect addresses are allowed");
+  // Apps such as Cursor and VS Code send every address they may use. Those not allowed here are left out, which the
+  // answer tells them (RFC 7591, section 3.2.1).
+  const requested = input?.redirect_uris;
+  const uris = Array.isArray(requested) && requested.length <= 20 ? requested.filter(allowedRedirect) : [];
+  if (uris.length === 0) {
+    return oauthError(c, 400, "invalid_redirect_uri", "none of the redirect addresses is allowed on this server");
   }
   const method = input?.token_endpoint_auth_method ?? "client_secret_basic";
   if (typeof method !== "string" || !AUTH_METHODS.includes(method)) {
@@ -166,17 +204,18 @@ oauth.post("/oauth/register", async (c) => {
 // ---------------------------------------------------------------- approval by the agent
 
 function page(c: Context<Web>, title: string, content: Html, status: 200 | 400 | 401 | 403 | 429 = 200) {
-  // Browsers apply form-action to every redirect that follows the form, and Google's may lead anywhere of its own.
-  return render(c, title, html`<h1>${title}</h1>${content}`, status, "'self' https:");
+  return render(c, title, html`<h1>${title}</h1>${content}`, status, OAUTH_FORM_ACTION);
 }
 
 function approvalPage(c: Context<Web>, client: Client, status: 200 | 401 | 429 = 200, notice = "", handle = "") {
   const t = STRINGS[language(c)];
   const { pathname, search } = new URL(c.req.url);
+  const redirectUri = c.req.query("redirect_uri")!;
   return page(c, t.title, html`
 <p>${t.asks(client.name)}</p>
 <p>${t.can}</p>
-<p class="muted">${t.returnsTo} ${new URL(c.req.query("redirect_uri")!).host}</p>
+<p class="muted">${t.returnsTo} ${new URL(redirectUri).host}</p>
+${LOOPBACK.test(redirectUri) ? html`<p>${t.local}</p>` : ""}
 <p><strong>${t.started}</strong></p>
 ${notice === "" ? "" : html`<p role="alert">${notice}</p>`}
 <article>
@@ -208,7 +247,7 @@ oauth.on(["GET", "POST"], "/oauth/authorize", async (c) => {
   // Until the client and its address are known to be right, errors must not be sent to that address.
   const client = await findClient(c.env, c.req.query("client_id") ?? "");
   const redirectUri = c.req.query("redirect_uri") ?? "";
-  if (client === null || !(JSON.parse(client.redirect_uris) as string[]).includes(redirectUri)) {
+  if (client === null || !isRegistered(client, redirectUri)) {
     return page(c, t.invalid, html`<p>${t.unknown}</p>`, 400);
   }
   const challenge = c.req.query("code_challenge") ?? "";

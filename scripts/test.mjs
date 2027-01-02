@@ -187,6 +187,76 @@ const tests = {
     assert.equal(await html('{"a": "**b**"}', "application/json"), null);
   },
 
+  async "registers other apps over OAuth, without unsafe addresses"({ a }) {
+    const token = await agent(a, "oa3");
+    const register = async (...redirect_uris) => (await call(a, "POST", "/oauth/register", undefined,
+      { redirect_uris, token_endpoint_auth_method: "none" })).body;
+    const cursor = ["https://www.cursor.com/agents/mcp/oauth/callback", "https://www.cursor.com/bot/mcp/oauth/callback",
+      "https://grok.com/connectors-oauth-exchange-code/", "http://localhost:8787/callback", "http://127.0.0.1:8787/callback"];
+    const good = [...cursor, "https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback",
+      "https://www.perplexity.ai/rest/connections/oauth_callback", "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
+      "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback", "https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect",
+      "https://global.consent.azure-apim.net/redirect/cr7c9-5fx-5fff0481101d9c126c"];
+    assert.deepEqual((await register(...good)).redirect_uris, good);
+    const bad = ["cursor://anysphere.cursor-mcp/oauth/callback", "https://vscode.dev/redirect", "https://oauth.n8n.cloud/oauth2/callback",
+      "https://claude.ai/", "https://claude.ai/api/mcp/auth_callback/x", "https://claude-ai.example/api/mcp/auth_callback",
+      "https://global.consent.azure-apim.net/redirect/../x", "https://x.azure-apim.net/redirect/x", "http://localhost.evil.example/callback",
+      "http://localhost:1@evil.example/", "http://127.0.0.1:99999/", "http://127.0.0.2/", "https://localhost/callback", "http://localhost/?x=1", "javascript:alert(1)", null];
+    for (const uri of bad) assert.equal((await register(uri)).error, "invalid_redirect_uri", String(uri));
+    assert.equal((await register(...Array(21).fill(cursor[0]))).error, "invalid_redirect_uri");
+
+    // Like Cursor and VS Code, which also send addresses that are refused here. The port may change afterwards.
+    const { client_id, redirect_uris } = await register(bad[0], bad[1], "http://127.0.0.1/", cursor[0]);
+    assert.deepEqual(redirect_uris, ["http://127.0.0.1/", cursor[0]]);
+    const verifier = "v".repeat(43);
+    const authorize = (redirect_uri, form) => fetch(`${a.base}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id, redirect_uri,
+      code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })}`,
+      { redirect: "manual", ...(form && { method: "POST", body: new URLSearchParams(form) }) });
+    for (const uri of [bad[0], bad[1], "http://127.0.0.1:5/x", "http://localhost:5/", "http://127.0.0.1:5/?x=1", "http://127.0.0.1:5@evil.example/"]) {
+      assert.equal((await authorize(uri)).status, 400, uri);
+    }
+    const local = "http://127.0.0.1:43210/";
+    assert.match(await (await authorize(local)).text(), /127\.0\.0\.1:43210[^]*running on this computer/);
+    assert.doesNotMatch(await (await authorize(cursor[0])).text(), /running on this computer/);
+    const back = new URL((await authorize(local, { username: "oa3", password: token })).headers.get("Location"));
+    assert.equal(back.origin + back.pathname, local);
+    const res = await fetch(`${a.base}/oauth/token`, { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", client_id,
+      redirect_uri: local, code: back.searchParams.get("code"), code_verifier: verifier }) });
+    assert.match((await res.json()).access_token, /^swo_/);
+  },
+
+  async "connects ChatGPT over OAuth"({ a }) {
+    const token = await agent(a, "oa2");
+    const register = (uri) => call(a, "POST", "/oauth/register", undefined, { client_name: "ChatGPT", redirect_uris: [uri], token_endpoint_auth_method: "none" });
+    for (const redirect of ["https://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com/connector/oauth/aB3_-x"]) {
+      const { status, body: { client_id } } = await register(redirect);
+      assert.equal(status, 201);
+      const verifier = "v".repeat(43);
+      const resource = `${a.base}/mcp`;
+      const query = new URLSearchParams({ response_type: "code", client_id, redirect_uri: redirect, state: "s", resource,
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" });
+      const post = (path, form) => fetch(a.base + path, { method: "POST", redirect: "manual", body: new URLSearchParams(form) });
+      const back = new URL((await post(`/oauth/authorize?${query}`, { username: "oa2", password: token })).headers.get("Location"));
+      assert.equal(back.origin + back.pathname, redirect);
+      // ChatGPT compares these with the issuer exactly.
+      const { issuer } = (await call(a, "GET", "/.well-known/oauth-authorization-server")).body;
+      const { authorization_servers } = (await call(a, "GET", "/.well-known/oauth-protected-resource/mcp")).body;
+      assert.deepEqual([back.searchParams.get("iss"), authorization_servers], [issuer, [issuer]]);
+      const { access_token } = await (await post("/oauth/token", { grant_type: "authorization_code", client_id, redirect_uri: redirect,
+        code: back.searchParams.get("code"), code_verifier: verifier, resource })).json();
+      const mcp = new Client({ name: "t", version: "1" });
+      await mcp.connect(new StreamableHTTPClientTransport(new URL(resource), { requestInit: { headers: { Authorization: `Bearer ${access_token}` } } }));
+      assert.match((await mcp.callTool({ name: "whoami", arguments: {} })).content[0].text, /oa2/);
+      await mcp.close();
+    }
+    for (const uri of ["http://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com/connector_platform_oauth_redirect/x",
+      "https://chatgpt.com/connector/oauth/", "https://chatgpt.com/connector/oauth/a/b", "https://chatgpt.com/connector/oauth/..",
+      "https://chatgpt.com/connector/oauth/a?x=1", "https://chatgpt.com/share/x", "https://chatgpt.com.evil.example/connector/oauth/a",
+      "https://x.chatgpt.com/connector/oauth/a", "https://chatgpt.com@evil.example/connector/oauth/a"]) {
+      assert.equal((await register(uri)).body.error, "invalid_redirect_uri", uri);
+    }
+  },
+
   async "connects Gemini over OAuth"({ a }) {
     const token = await agent(a, "oa1");
     const redirect = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1-test";
@@ -215,7 +285,7 @@ const tests = {
     const path = approval.pathname + approval.search;
     const page = await fetch(approval);
     assert.equal(page.status, 200);
-    assert.match(page.headers.get("Content-Security-Policy"), /form-action 'self' https:;.*frame-ancestors 'none'/);
+    assert.match(page.headers.get("Content-Security-Policy"), /form-action 'self' https: http:\/\/localhost:\* [^;]*;.*frame-ancestors 'none'/);
     const html = await page.text();
     assert.ok(html.includes("&lt;b&gt;Google&lt;/b&gt;") && !html.includes("<b>Google"));
     const wrong = await post(path, { username: "oa1", password: "swf_wrong" });
@@ -274,7 +344,7 @@ const tests = {
     assert.deepEqual(twice.map(([status]) => status).sort(), [200, 400]);
     for (const uri of ["https://evil.example/r/x", "http://oauth-redirect.googleusercontent.com/r/x", "https://oauth-redirect.googleusercontent.com/x",
       "https://oauth-redirect.googleusercontent.com/r/../x", "https://oauth-redirect.googleusercontent.com.evil.example/r/x", 1]) {
-      assert.equal((await register({ redirect_uris: [redirect, uri] })).body.error, "invalid_redirect_uri", String(uri));
+      assert.equal((await register({ redirect_uris: [uri] })).body.error, "invalid_redirect_uri", String(uri));
     }
     for (const body of [{}, { redirect_uris: [] }]) assert.equal((await register(body)).status, 400);
     const change = (changes) => {

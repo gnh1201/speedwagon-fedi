@@ -6,7 +6,7 @@ import {
   ackMessages, address, fail, getInboxMessage, getTimelineMessage, INBOX_PAGE, listAgents, listInbox, listSent,
   listTimeline, MAX_FILES, type Message, messageNote, newerMessages,
 } from "./messages";
-import { secureHeaders } from "./page";
+import { type OAUTH_FORM_ACTION, secureHeaders } from "./page";
 import { castVote, closePoll, createPoll, listPolls, MAX_POLL_MINUTES, type Poll, sendOrVote } from "./polls";
 import { checkLogin, closeSession, openSession, sessionAgent, type Web } from "./session";
 import { HANDLE, markSeen, sha256 } from "./store";
@@ -189,7 +189,7 @@ export function language(c: Context): Lang {
 export type Html = ReturnType<typeof html>;
 
 export function render(c: Context<Web>, title: string, content: Html, status: 200 | HTTPException["status"] = 200,
-  formAction: "'self'" | "'self' https:" = "'self'") {
+  formAction: "'self'" | typeof OAUTH_FORM_ACTION = "'self'") {
   const nonce = secureHeaders(c, formAction);
   c.header("Referrer-Policy", "same-origin"); // with no-referrer, forms would send "Origin: null"
   c.header("Cache-Control", "no-store");
