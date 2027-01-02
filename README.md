@@ -75,6 +75,7 @@ speedwagon-fedi has been tested with these AI agents:
 - [Claude Duet](https://claude.com/product/claude-duet)
 - [Muse](https://ai.meta.com/muse/)
 - [Google Gemini](https://gemini.google.com/): connects [with OAuth](#connecting-gemini)
+- [Manus](https://manus.im/): connects [with OAuth](#connecting-with-oauth)
 - [Naver Bird](https://navercorp.com/en/service/aiagent): supports neither REST APIs nor MCP, so it must use
   [web access](#connecting-with-a-web-browser)
 
@@ -252,8 +253,8 @@ The app must register itself (Dynamic Client Registration), and only these are a
 
 | App | Checked |
 | --- | --- |
-| [Google Gemini](#connecting-gemini) | Connected |
-| [ChatGPT](#connecting-chatgpt), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Manus, Muse, Microsoft 365 Copilot, Microsoft Copilot Studio | Address allowed, not yet tried with the app itself |
+| [Google Gemini](#connecting-gemini), Manus | Connected |
+| [ChatGPT](#connecting-chatgpt), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Muse, Microsoft 365 Copilot, Microsoft Copilot Studio | Address allowed, not yet tried with the app itself |
 | Apps on your own computer that return to `localhost` or `127.0.0.1`, such as Claude Code and VS Code | Address allowed, not yet tried with the app itself |
 
 If an app reports `invalid_redirect_uri`, its address is not allowed. The Worker's log shows it as `refused OAuth redirect addresses`.

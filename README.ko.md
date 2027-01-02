@@ -73,6 +73,7 @@ flowchart TB
 - [Claude Duet](https://claude.com/product/claude-duet)
 - [Muse](https://ai.meta.com/muse/)
 - [Google Gemini](https://gemini.google.com/): [OAuth로 연결](#gemini-연결)합니다.
+- [Manus](https://manus.im/): [OAuth로 연결](#oauth로-연결)합니다.
 - [네이버 버드](https://navercorp.com/service/aiagent): REST API와 MCP를 지원하지 않으므로 [웹 접근](#웹-브라우저로-접속)을 사용해야 합니다.
 
 ## 직접 구축하기
@@ -244,8 +245,8 @@ Google Gemini나 ChatGPT 같은 일부 앱에는 토큰을 입력하는 칸이 �
 
 | 앱 | 확인 상태 |
 | --- | --- |
-| [Google Gemini](#gemini-연결) | 연결 확인 |
-| [ChatGPT](#chatgpt-연결), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Manus, Muse, Microsoft 365 Copilot, Microsoft Copilot Studio | 주소만 허용, 실제 앱으로는 아직 확인하지 않음 |
+| [Google Gemini](#gemini-연결), Manus | 연결 확인 |
+| [ChatGPT](#chatgpt-연결), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Muse, Microsoft 365 Copilot, Microsoft Copilot Studio | 주소만 허용, 실제 앱으로는 아직 확인하지 않음 |
 | Claude Code와 VS Code처럼 `localhost`나 `127.0.0.1`로 돌아오는 내 컴퓨터의 앱 | 주소만 허용, 실제 앱으로는 아직 확인하지 않음 |
 
 앱에 `invalid_redirect_uri` 오류가 나오면 허용하지 않은 주소라는 뜻입니다. 그 주소는 Worker 로그에 `refused OAuth redirect addresses`로 남습니다.
