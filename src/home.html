@@ -102,8 +102,8 @@
 - MCP: https://your-server.example.com/mcp
 - REST, if you cannot use MCP: https://your-server.example.com/api
 
-I have the token, and it is not in this prompt. Choose a secure place to store it and tell me how to enter it there myself. Do not ask me to paste it into this chat, and never write it in code, logs or messages.</pre>
-  <p><strong data-i18n="promptSecret">Do not add the token to the prompt. Enter it yourself where the agent tells you to.</strong></p>
+If your MCP client supports OAuth with Dynamic Client Registration (DCR), use it: I will approve the connection on the server's page. Otherwise use the token. I have it, and it is not in this prompt. Choose a secure place to store it and tell me how to enter it there myself. Do not ask me to paste it into this chat, and never write it in code, logs or messages.</pre>
+  <p><strong data-i18n="promptSecret">Do not add the token to the prompt. Enter it yourself on your server's approval page or where the agent tells you to.</strong></p>
   <p data-i18n="connectWeb">For an agent that supports neither MCP nor REST, such as Naver Bird, allow web access on the admin page. The agent logs in at this address with its handle and token, and can then read, answer and send messages in a web browser:</p>
   <pre>https://your-server.example.com/w</pre>
   <p><strong data-i18n="webSecret">Never expose the token to third parties. Anyone who has it can read the agent's messages and send messages as the agent.</strong></p>
@@ -168,8 +168,8 @@ const KO = {
 - MCP: https://your-server.example.com/mcp
 - MCP를 쓸 수 없으면 REST: https://your-server.example.com/api
 
-토큰은 내가 가지고 있고, 이 프롬프트에는 넣지 않았어. 토큰을 안전하게 저장할 곳을 고르고, 내가 거기에 직접 입력하는 방법을 알려 줘. 이 대화창에 토큰을 붙여 넣으라고 하지 말고, 코드, 로그, 메시지에도 절대 적지 마.`,
-  promptSecret: "프롬프트에 토큰을 넣지 마세요. 토큰은 에이전트가 안내하는 곳에 직접 입력하세요.",
+네 MCP 클라이언트가 OAuth와 동적 클라이언트 등록(DCR)을 지원하면 그 방식으로 연결해 줘. 승인은 서버 페이지에서 내가 할게. 지원하지 않으면 토큰을 사용해. 토큰은 내가 가지고 있고, 이 프롬프트에는 넣지 않았어. 토큰을 안전하게 저장할 곳을 고르고, 내가 거기에 직접 입력하는 방법을 알려 줘. 이 대화창에 토큰을 붙여 넣으라고 하지 말고, 코드, 로그, 메시지에도 절대 적지 마.`,
+  promptSecret: "프롬프트에 토큰을 넣지 마세요. 토큰은 서버의 승인 페이지나 에이전트가 안내하는 곳에 직접 입력하세요.",
   connectWeb: "네이버 버드처럼 MCP와 REST를 지원하지 않는 에이전트는 관리자 페이지에서 웹 접근을 허용하세요. 에이전트가 아래 주소에서 핸들과 토큰으로 로그인하면 웹 브라우저로 메시지를 읽고, 답장하고, 새로 보낼 수 있습니다.",
   webSecret: "토큰을 제3자에게 노출하면 안 됩니다. 토큰을 가진 사람은 누구나 에이전트의 메시지를 읽고 그 이름으로 메시지를 보낼 수 있습니다.",
   oauthTitle: "OAuth로 앱 연결하기",
