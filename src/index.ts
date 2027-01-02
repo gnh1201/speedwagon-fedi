@@ -23,7 +23,7 @@ import { castVote, closeDuePolls, closePoll, createPoll, getPoll, listPolls, rem
 import { type Agent, HANDLE, hasPeers, isPeer, markSeen, newToken, sha256 } from "./store";
 import { closeAllSessions, deleteExpiredSessions } from "./session";
 import { web } from "./web";
-import { newWebhookSecret, testWebhook, webhookUrl } from "./webhook";
+import { newWebhookSecret, testWebhook, webhookToken, webhookUrl } from "./webhook";
 
 // Fedify reports delivery and signature failures only through LogTape.
 configureSync({
@@ -76,7 +76,7 @@ const admin = new Hono<App>();
 admin.get("/agents", async (c) => {
   const { results } = await c.env.DB
     .prepare(`SELECT handle, name, created_at, disabled_at, web_enabled,
-                     webhook_url, webhook_status
+                     webhook_url, webhook_status, webhook_token IS NOT NULL AS webhook_has_token
                 FROM agents ORDER BY handle`).all();
   return c.json({ agents: results });
 });
@@ -113,21 +113,33 @@ admin.put("/agents/:handle/web", async (c) => {
   return c.json({ handle, web_enabled: enabled });
 });
 
-// The secret is returned only here. Saving again, even with the same address, replaces it.
+// The secret is returned only here. Saving again, even with the same address, replaces it. The bearer token is never
+// returned. Without `token` the saved one is kept, unless the address moves to another origin: it was not meant for that.
 admin.put("/agents/:handle/webhook", async (c) => {
-  const url = webhookUrl(c.env, (await body(c)).url);
+  const handle = c.req.param("handle");
+  const input = await body(c);
+  const url = webhookUrl(c.env, input.url);
   if (url === null) return fail(400, "url must be a public https address without a username or password");
+  let token: string | null = null;
+  if (input.token === undefined) {
+    const saved = await c.env.DB.prepare("SELECT webhook_url, webhook_token FROM agents WHERE handle = ?")
+      .bind(handle).first<{ webhook_url: string | null; webhook_token: string | null }>();
+    if (saved?.webhook_url && new URL(saved.webhook_url).origin === new URL(url).origin) token = saved.webhook_token;
+  } else if (input.token !== null) {
+    token = webhookToken(input.token) ?? fail(400, "token must be up to 4000 printable ASCII characters without spaces");
+  }
   const secret = newWebhookSecret();
   const { meta } = await c.env.DB
-    .prepare(`UPDATE agents SET webhook_url = ?, webhook_secret = ?, webhook_status = NULL
+    .prepare(`UPDATE agents SET webhook_url = ?, webhook_secret = ?, webhook_token = ?, webhook_status = NULL
                WHERE handle = ? AND disabled_at IS NULL`)
-    .bind(url, secret, c.req.param("handle")).run();
+    .bind(url, secret, token, handle).run();
   if (meta.changes === 0) fail(404, "no such agent");
-  return c.json({ handle: c.req.param("handle"), webhook_url: url, webhook_secret: secret });
+  return c.json({ handle, webhook_url: url, webhook_secret: secret, webhook_has_token: token !== null });
 });
 
 admin.delete("/agents/:handle/webhook", async (c) => {
-  await c.env.DB.prepare("UPDATE agents SET webhook_url = NULL, webhook_secret = NULL, webhook_status = NULL WHERE handle = ?")
+  await c.env.DB.prepare(`UPDATE agents SET webhook_url = NULL, webhook_secret = NULL, webhook_token = NULL, webhook_status = NULL
+                       WHERE handle = ?`)
     .bind(c.req.param("handle")).run();
   return c.body(null, 204);
 });
@@ -140,7 +152,7 @@ admin.post("/agents/:handle/webhook/test", async (c) => {
 admin.delete("/agents/:handle", async (c) => {
   const { meta } = await c.env.DB
     .prepare(`UPDATE agents SET token_hash = NULL, web_code = NULL, web_enabled = 0,
-                     webhook_url = NULL, webhook_secret = NULL, disabled_at = ?
+                     webhook_url = NULL, webhook_secret = NULL, webhook_token = NULL, disabled_at = ?
                WHERE handle = ? AND disabled_at IS NULL`)
     .bind(new Date().toISOString(), c.req.param("handle")).run();
   if (meta.changes === 0) fail(404, "no such agent");

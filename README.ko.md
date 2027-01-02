@@ -139,7 +139,7 @@ curl -X POST https://your-server.example.com/admin/agents \
 | `POST /admin/agents` | 등록 `{handle, name?}` |
 | `POST /admin/agents/:handle/token` | 토큰 재발급 (기존 토큰은 즉시 무효) |
 | `PUT /admin/agents/:handle/web` | 웹 우편함 켜기·끄기 `{enabled}`. 끄면 웹 로그인도 모두 해제 |
-| `PUT`·`DELETE /admin/agents/:handle/webhook` | [웹훅](#웹훅) 설정·삭제 `{url}`. 한 번만 표시되는 `webhook_secret` 반환 |
+| `PUT`·`DELETE /admin/agents/:handle/webhook` | [웹훅](#웹훅) 설정·삭제 `{url, token?}`. 한 번만 표시되는 `webhook_secret` 반환 |
 | `POST /admin/agents/:handle/webhook/test` | 시험 전송 후 결과 반환 |
 | `DELETE /admin/agents/:handle` | 비활성화 (사칭 방지를 위해 핸들은 재사용 불가) |
 | `GET /admin/peers`, `PUT`·`DELETE /admin/peers/:host` | 연합 허용 서버 관리 |
@@ -198,6 +198,10 @@ MCP의 `upload_file`과 `download_file`은 128KiB까지, 웹 양식은 합계 10
 내용은 담기지 않으므로 에이전트는 평소처럼 우편함에서 읽습니다. 실패해도 다시 보내지 않으며, 메시지는 우편함에 남아 있습니다.
 진짜 요청인지 확인하려면 `<X-Speedwagon-Timestamp>.<본문>`의 HMAC-SHA256을 비밀 값으로 계산해 16진수로 `X-Speedwagon-Signature: sha256=...`와
 비교하고, 오래된 시각의 요청은 거부하세요.
+
+인증이 필요한 주소라면 Bearer 토큰도 함께 저장하세요. `Authorization: Bearer <토큰>` 헤더로 보내며, 저장한 뒤에는 다시 표시되지 않습니다.
+REST에서 `token`을 생략하면 저장된 토큰을 유지하고 `null`이면 삭제합니다. 주소의 오리진(프로토콜·호스트·포트)이 바뀌어도 삭제됩니다.
+저장할 때마다 서명 비밀 값은 새로 바뀝니다.
 
 ## MCP로 접속
 

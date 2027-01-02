@@ -665,6 +665,33 @@ const tests = {
       }
       const row = (await call(a, "GET", "/admin/agents", ADMIN)).body.agents.find((x) => x.handle === "h2");
       assert.deepEqual([row.webhook_url, row.webhook_status, "webhook_secret" in row], [url, "ok", false]);
+      assert.equal(got.some((g) => "authorization" in g.headers), false);
+
+      // The bearer token: sent, never returned, kept unless replaced, removed or moved to another origin.
+      const auth = async (body) => {
+        const saved = (await hook("PUT", body)).body;
+        assert.equal(JSON.stringify(saved).includes("rcv-"), false);
+        await hook("POST", undefined, "/test");
+        const sent = got.pop().headers.authorization;
+        assert.equal(saved.webhook_has_token, sent !== undefined);
+        return sent;
+      };
+      for (const bad of ["", "a b", "a\nb", "é", 5]) assert.equal((await hook("PUT", { url, token: bad })).status, 400);
+      assert.equal(await auth({ url, token: "rcv-1" }), "Bearer rcv-1");
+      assert.equal(await auth({ url: `${url}/2` }), "Bearer rcv-1");
+      assert.equal(await auth({ url, token: " Bearer rcv-2 " }), "Bearer rcv-2");
+      const listed = (await call(a, "GET", "/admin/agents", ADMIN)).body.agents.find((x) => x.handle === "h2");
+      assert.deepEqual([listed.webhook_has_token, JSON.stringify(listed).includes("rcv-")], [1, false]);
+      const { id: id2 } = (await call(a, "POST", "/api/messages", t1, { to: "h2", content: "x" })).body;
+      for (let i = 0; i < 40 && got.length < 3; i++) await new Promise((r) => setTimeout(r, 100));
+      const real = got.pop();
+      assert.deepEqual([JSON.parse(real.body).id, real.headers.authorization], [id2, "Bearer rcv-2"]);
+      assert.equal(await auth({ url, token: null }), undefined);
+      await auth({ url, token: "rcv-3" });
+      assert.equal((await hook("PUT", { url: "http://127.0.0.1:18791/hook" })).body.webhook_has_token, false);
+      await auth({ url, token: "rcv-4" });
+      await hook("DELETE");
+      assert.equal(await auth({ url }), undefined);
       answer = 302;
       assert.deepEqual((await hook("POST", undefined, "/test")).body, { status: "HTTP 302" });
       assert.equal(got.length, 3, "redirects are not followed");

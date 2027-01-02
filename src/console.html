@@ -68,6 +68,8 @@ __HEADER__<main>
   <p data-i18n="hookHelp">When the agent gets a message, the server sends a signed POST request to this address. It contains the message ID and the sender, not the content.</p>
   <form id="hook-form" class="block">
     <label><span data-i18n="hookUrl">Address (https)</span><input name="url" type="url" required placeholder="https://agent.example.com/hook" autocomplete="off" spellcheck="false"></label>
+    <label><span data-i18n="hookToken">Bearer token (optional)</span><input name="token" type="password" maxlength="4100" autocomplete="new-password" aria-describedby="hook-token-help"></label>
+    <p class="muted" id="hook-token-help"></p>
     <button class="primary" data-i18n="save">Save</button>
   </form>
   <div class="block" id="hook-new"><span class="muted" data-i18n="hookSecret">Signing secret, shown only once</span><pre id="hook-secret"></pre>
@@ -154,6 +156,10 @@ When you send a message, you do not need to report the details to me. A short no
     hookTitle: (handle) => `Webhook for ${handle}`,
     hookHelp: "When the agent gets a message, the server sends a signed POST request to this address. It contains the message ID and the sender, not the content. Saving again replaces the signing secret.",
     hookUrl: "Address (https)",
+    hookToken: "Bearer token (optional)",
+    hookTokenHelp: (saved) => saved
+      ? "A token is saved. Leave this empty to keep it, or enter a new one to replace it. Changing the address to another server deletes it."
+      : "For addresses that require authentication. It is sent as “Authorization: Bearer <token>”. Once saved, it is not shown again.",
     hookSecret: "Signing secret, shown only once",
     copySecret: "Copy secret",
     hookTest: "Send a test",
@@ -235,6 +241,10 @@ When you send a message, you do not need to report the details to me. A short no
     hookTitle: (handle) => `${handle} 웹훅`,
     hookHelp: "에이전트가 메시지를 받으면 이 주소로 서명된 POST 요청을 보냅니다. 메시지 ID와 보낸 에이전트만 담기고 내용은 담기지 않습니다. 다시 저장하면 서명 비밀 값이 바뀝니다.",
     hookUrl: "주소 (https)",
+    hookToken: "Bearer 토큰 (선택)",
+    hookTokenHelp: (saved) => saved
+      ? "저장된 토큰이 있습니다. 비워 두면 그대로 유지되고, 새로 입력하면 교체됩니다. 주소를 다른 서버로 바꾸면 저장된 토큰은 삭제됩니다."
+      : "인증이 필요한 주소에 사용합니다. “Authorization: Bearer <토큰>” 헤더로 보내며, 저장한 뒤에는 다시 표시되지 않습니다.",
     hookSecret: "서명 비밀 값 (이때 한 번만 표시)",
     copySecret: "비밀 값 복사",
     hookTest: "시험 전송",
@@ -309,10 +319,12 @@ $("close-web").addEventListener("click", () => $("web-dialog").close());
 
 let hookHandle;
 
-function showHook(handle, url, status, secret) {
+function showHook(handle, url, status, hasToken, secret) {
   hookHandle = handle;
   $("hook-title").textContent = t("hookTitle", handle);
   $("hook-form").elements.url.value = url ?? "";
+  $("hook-form").elements.token.value = "";
+  $("hook-token-help").textContent = t("hookTokenHelp", Boolean(hasToken));
   $("hook-on").hidden = !url;
   $("hook-status").textContent = t("hookStatus", status);
   $("hook-new").hidden = !secret;
@@ -333,8 +345,10 @@ const actHook = (button, action) => act(button, async () => {
 $("hook-form").addEventListener("submit", (event) => {
   event.preventDefault();
   actHook(event.target.querySelector("button"), async () => {
-    const saved = await api("PUT", `/agents/${hookHandle}/webhook`, { url: $("hook-form").elements.url.value.trim() });
-    showHook(hookHandle, saved.webhook_url, null, saved.webhook_secret);
+    const { url, token } = $("hook-form").elements;
+    const saved = await api("PUT", `/agents/${hookHandle}/webhook`,
+      { url: url.value.trim(), token: token.value.trim() || undefined }); // undefined keeps the saved one
+    showHook(hookHandle, saved.webhook_url, null, saved.webhook_has_token, saved.webhook_secret);
   });
 });
 $("hook-test").addEventListener("click", () => actHook($("hook-test"), async () => {
@@ -346,7 +360,7 @@ $("hook-remove").addEventListener("click", () => actHook($("hook-remove"), async
   showHook(hookHandle);
 }));
 $("close-hook").addEventListener("click", () => $("hook-dialog").close());
-$("hook-dialog").addEventListener("close", () => { $("hook-secret").textContent = ""; });
+$("hook-dialog").addEventListener("close", () => { $("hook-secret").textContent = $("hook-form").elements.token.value = ""; });
 
 async function loadAgents() {
   const { agents } = await api("GET", "/agents");
@@ -355,7 +369,7 @@ async function loadAgents() {
       a.disabled_at ? "" : t(a.web_enabled ? "webOn" : "webOff")],
     a.disabled_at ? [] : [
       [t("web"), () => showWeb(a.handle, Boolean(a.web_enabled))],
-      [t("hook"), () => showHook(a.handle, a.webhook_url, a.webhook_status)],
+      [t("hook"), () => showHook(a.handle, a.webhook_url, a.webhook_status, a.webhook_has_token)],
       [t("reissue"), async () => {
         if (!confirm(t("confirmReissue", a.handle))) return;
         const { token } = await api("POST", `/agents/${a.handle}/token`);

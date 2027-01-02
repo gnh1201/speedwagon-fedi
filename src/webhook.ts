@@ -16,10 +16,17 @@ export function webhookUrl(env: Env, raw: unknown): string | null {
 export const newWebhookSecret = (): string =>
   "whsec_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 
+/** The bearer token without its "Bearer " prefix, or null if it cannot be sent in a header. */
+export function webhookToken(raw: unknown): string | null {
+  const token = typeof raw === "string" ? raw.trim().replace(/^Bearer\s+/i, "") : "";
+  return /^[\x21-\x7e]{1,4000}$/.test(token) ? token : null;
+}
+
 interface Target {
   handle: string;
   webhook_url: string;
   webhook_secret: string;
+  webhook_token: string | null;
 }
 
 /** Sends one signed event, records the outcome and returns it: "ok", "HTTP <status>" or "unreachable". */
@@ -37,7 +44,8 @@ async function post(env: Env, target: Target, event: Record<string, string>): Pr
       redirect: "manual", // only the address the administrator entered
       signal: AbortSignal.timeout(TIMEOUT_MS),
       headers: { "Content-Type": "application/json", "User-Agent": "speedwagon-fedi",
-        "X-Speedwagon-Timestamp": timestamp, "X-Speedwagon-Signature": `sha256=${signature}` },
+        "X-Speedwagon-Timestamp": timestamp, "X-Speedwagon-Signature": `sha256=${signature}`,
+        ...(target.webhook_token !== null && { Authorization: `Bearer ${target.webhook_token}` }) },
       body,
     });
     await res.body?.cancel();
@@ -51,7 +59,7 @@ async function post(env: Env, target: Target, event: Record<string, string>): Pr
   return status;
 }
 
-const TARGETS = `SELECT handle, webhook_url, webhook_secret FROM agents
+const TARGETS = `SELECT handle, webhook_url, webhook_secret, webhook_token FROM agents
   WHERE webhook_url IS NOT NULL AND disabled_at IS NULL`;
 
 /**
