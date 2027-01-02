@@ -36,6 +36,10 @@ const REDIRECT_URIS = [
   /^https:\/\/(www|enterprise)\.perplexity\.ai\/rest\/connections\/oauth_callback$/,
   // Mistral: https://developers.docusign.com/platform/mcp-server/mistral-vibe/ (Mistral does not document it)
   /^https:\/\/callback\.mistral\.ai\/v1\/integrations_auth\/oauth2_callback$/,
+  // Manus, as registered in https://github.com/mctlhq/mctl-telegram/blob/main/docs/platforms/compatibility.md
+  /^https:\/\/manus\.im\/api\/webhook\/mcp\/callback$/,
+  // Muse, as seen in https://github.com/Weftsh/weft/issues/2576
+  /^https:\/\/agent\.meta\.ai\/api\/hatch\/oauth\/callback$/,
   // Microsoft 365 Copilot: https://learn.microsoft.com/microsoft-365/copilot/extensibility/plugin-authentication-oauth
   /^https:\/\/teams\.microsoft\.com\/api\/platform\/v1\.0\/oAuthRedirect$/,
   // Microsoft Copilot Studio, as seen in https://github.com/tableau/tableau-mcp/issues/866
@@ -177,6 +181,8 @@ oauth.post("/oauth/register", async (c) => {
   const requested = input?.redirect_uris;
   const uris = Array.isArray(requested) && requested.length <= 20 ? requested.filter(allowedRedirect) : [];
   if (uris.length === 0) {
+    // Apps rarely show their address, and it is needed to decide whether to allow them.
+    console.warn("refused OAuth redirect addresses", JSON.stringify(requested)?.slice(0, 1000));
     return oauthError(c, 400, "invalid_redirect_uri", "none of the redirect addresses is allowed on this server");
   }
   const method = input?.token_endpoint_auth_method ?? "client_secret_basic";

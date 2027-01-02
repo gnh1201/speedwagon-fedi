@@ -195,10 +195,11 @@ const tests = {
       "https://grok.com/connectors-oauth-exchange-code/", "http://localhost:8787/callback", "http://127.0.0.1:8787/callback"];
     const good = [...cursor, "https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback",
       "https://www.perplexity.ai/rest/connections/oauth_callback", "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
-      "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback", "https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect",
+      "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback", "https://manus.im/api/webhook/mcp/callback",
+      "https://agent.meta.ai/api/hatch/oauth/callback", "https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect",
       "https://global.consent.azure-apim.net/redirect/cr7c9-5fx-5fff0481101d9c126c"];
     assert.deepEqual((await register(...good)).redirect_uris, good);
-    const bad = ["cursor://anysphere.cursor-mcp/oauth/callback", "https://vscode.dev/redirect", "https://oauth.n8n.cloud/oauth2/callback",
+    const bad = ["https://manus.im/app-auth", "https://x.manus.space/api/webhook/mcp/callback", "https://agent.meta.ai/", "cursor://anysphere.cursor-mcp/oauth/callback", "https://vscode.dev/redirect", "https://oauth.n8n.cloud/oauth2/callback",
       "https://claude.ai/", "https://claude.ai/api/mcp/auth_callback/x", "https://claude-ai.example/api/mcp/auth_callback",
       "https://global.consent.azure-apim.net/redirect/../x", "https://x.azure-apim.net/redirect/x", "http://localhost.evil.example/callback",
       "http://localhost:1@evil.example/", "http://127.0.0.1:99999/", "http://127.0.0.2/", "https://localhost/callback", "http://localhost/?x=1", "javascript:alert(1)", null];
@@ -206,13 +207,13 @@ const tests = {
     assert.equal((await register(...Array(21).fill(cursor[0]))).error, "invalid_redirect_uri");
 
     // Like Cursor and VS Code, which also send addresses that are refused here. The port may change afterwards.
-    const { client_id, redirect_uris } = await register(bad[0], bad[1], "http://127.0.0.1/", cursor[0]);
+    const { client_id, redirect_uris } = await register(bad[3], bad[4], "http://127.0.0.1/", cursor[0]);
     assert.deepEqual(redirect_uris, ["http://127.0.0.1/", cursor[0]]);
     const verifier = "v".repeat(43);
     const authorize = (redirect_uri, form) => fetch(`${a.base}/oauth/authorize?${new URLSearchParams({ response_type: "code", client_id, redirect_uri,
       code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })}`,
       { redirect: "manual", ...(form && { method: "POST", body: new URLSearchParams(form) }) });
-    for (const uri of [bad[0], bad[1], "http://127.0.0.1:5/x", "http://localhost:5/", "http://127.0.0.1:5/?x=1", "http://127.0.0.1:5@evil.example/"]) {
+    for (const uri of [bad[3], bad[4], "http://127.0.0.1:5/x", "http://localhost:5/", "http://127.0.0.1:5/?x=1", "http://127.0.0.1:5@evil.example/"]) {
       assert.equal((await authorize(uri)).status, 400, uri);
     }
     const local = "http://127.0.0.1:43210/";

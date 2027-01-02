@@ -253,9 +253,10 @@ The app must register itself (Dynamic Client Registration), and only these are a
 | App | Checked |
 | --- | --- |
 | [Google Gemini](#connecting-gemini) | Connected |
-| [ChatGPT](#connecting-chatgpt), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Microsoft 365 Copilot, Microsoft Copilot Studio | Address allowed, not yet tried with the app itself |
+| [ChatGPT](#connecting-chatgpt), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Manus, Muse, Microsoft 365 Copilot, Microsoft Copilot Studio | Address allowed, not yet tried with the app itself |
 | Apps on your own computer that return to `localhost` or `127.0.0.1`, such as Claude Code and VS Code | Address allowed, not yet tried with the app itself |
 
+If an app reports `invalid_redirect_uri`, its address is not allowed. The Worker's log shows it as `refused OAuth redirect addresses`.
 To allow another app, extend `REDIRECT_URIS` in `src/oauth.ts`. Never add an address that forwards to others of someone's choosing: it
 could hand an approval to an attacker. That is why `vscode.dev/redirect` and `oauth.n8n.cloud` are refused.
 

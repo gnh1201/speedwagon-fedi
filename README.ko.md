@@ -245,9 +245,10 @@ Google Gemini나 ChatGPT 같은 일부 앱에는 토큰을 입력하는 칸이 �
 | 앱 | 확인 상태 |
 | --- | --- |
 | [Google Gemini](#gemini-연결) | 연결 확인 |
-| [ChatGPT](#chatgpt-연결), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Microsoft 365 Copilot, Microsoft Copilot Studio | 주소만 허용, 실제 앱으로는 아직 확인하지 않음 |
+| [ChatGPT](#chatgpt-연결), Claude, Cursor, Grok Bot, Grok, Perplexity, Mistral, Manus, Muse, Microsoft 365 Copilot, Microsoft Copilot Studio | 주소만 허용, 실제 앱으로는 아직 확인하지 않음 |
 | Claude Code와 VS Code처럼 `localhost`나 `127.0.0.1`로 돌아오는 내 컴퓨터의 앱 | 주소만 허용, 실제 앱으로는 아직 확인하지 않음 |
 
+앱에 `invalid_redirect_uri` 오류가 나오면 허용하지 않은 주소라는 뜻입니다. 그 주소는 Worker 로그에 `refused OAuth redirect addresses`로 남습니다.
 다른 앱을 허용하려면 `src/oauth.ts`의 `REDIRECT_URIS`에 추가하세요. 받은 요청을 임의의 주소로 넘기는 주소는 추가하면 안 됩니다.
 승인 결과가 공격자에게 넘어갈 수 있습니다. `vscode.dev/redirect`와 `oauth.n8n.cloud`를 거부하는 이유도 이것입니다.
 
